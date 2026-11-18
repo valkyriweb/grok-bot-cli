@@ -440,6 +440,64 @@ test("intake capacity retains old checkpoint and all pending records", async (t)
   assert.equal(limited.status().receiptCount, 0);
 });
 
+test("an entry without a body holds the cursor before it and resumes once it is readable", async (t) => {
+  const f = await fixture(t);
+  await f.engine.startBinding({
+    grokTarget: "target",
+    codexThreadId: "thread",
+  });
+  await f.engine.close();
+  const { openRelayEngine } = await import("../src/core/relay/engine.js");
+  let incomplete = { seq: 2, entryId: "missing" }, now = 1000;
+  const engine = await openRelayEngine({
+    stateDir: f.engine.stateDir,
+    profile: "fixture",
+    env: { CODEX_HOME: f.fake.home },
+    gateway: { tail: async () => ({ entries: f.page.slice(), ...(incomplete ? { incomplete } : {}) }) },
+    clock: () => now,
+  });
+  t.after(() => engine.close());
+  const before = engine.status().receiptCount;
+  f.page.push({ id: "one", kind: "message", text: "one" });
+  await engine.tick();
+  let target = engine.status().targets[0];
+  assert.deepEqual([target.cursor, target.state, target.reason], ["one", "backoff", "transcript-incomplete"]);
+  assert.equal(engine.status().receiptCount, before);
+  now += 60000;
+  await engine.tick();
+  target = engine.status().targets[0];
+  assert.deepEqual([target.cursor, target.state, target.reason], ["one", "backoff", "transcript-incomplete"]);
+  assert.equal(engine.status().receiptCount, before);
+  incomplete = null;
+  f.page.push(
+    { id: "missing", kind: "message", text: "two" },
+    { id: "three", kind: "send-message", requestId: "r3", text: "three" },
+  );
+  now += 60000;
+  await engine.tick();
+  target = engine.status().targets[0];
+  assert.deepEqual([target.cursor, target.state, target.reason], ["three", "running", null]);
+  assert.ok(engine.status().receiptCount > before);
+});
+
+test("a new link refuses to baseline on a transcript with an entry without a body", async (t) => {
+  const f = await fixture(t);
+  await f.engine.close();
+  const { openRelayEngine } = await import("../src/core/relay/engine.js");
+  const engine = await openRelayEngine({
+    stateDir: f.engine.stateDir,
+    profile: "fixture",
+    env: { CODEX_HOME: f.fake.home },
+    gateway: {
+      resolve: async (ref) => ({ id: ref, name: "Fixture" }),
+      tail: async () => ({ entries: [{ id: "old", kind: "message" }], incomplete: { seq: 2 } }),
+    },
+  });
+  t.after(() => engine.close());
+  await assert.rejects(engine.startBinding({ grokTarget: "target", codexThreadId: "thread" }), /Transcript coverage incomplete/);
+  assert.deepEqual(engine.status().targets, []);
+});
+
 test("hop-bound reply pauses visibly instead of creating a further delivery", async (t) => {
   const f = await fixture(t);
   await f.engine.sendToGrok({

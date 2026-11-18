@@ -1,6 +1,8 @@
-import { entryText, sourceEntryId } from "../transcript.js";
+import { entryText, sourceEntryId, transcriptIncomplete } from "../transcript.js";
 import { op, hash, MAX_TEXT, pageEntries, messageText } from "./records.js";
 import { grokApprovalNotice } from "../grok-approvals.js";
+
+const INCOMPLETE_RETRY_MS = 30000;
 
 /** Correlate the whole page before atomically recording intake and advancing its checkpoint. */
 export function createIntake({
@@ -13,7 +15,11 @@ export function createIntake({
   const change = (section, value) => state.commit([op(section, value)]);
   async function baseline(targetId) {
     if (state.read().targets[targetId]) return;
-    const page = pageEntries(await gateway.tail(targetId));
+    const payload = await gateway.tail(targetId);
+    const page = pageEntries(payload);
+    // A baseline before a missing row would later relay rows that predate the link.
+    if (transcriptIncomplete(payload?.transcript ?? payload))
+      throw new Error("Transcript coverage incomplete: the backend omitted an entry body; retry once it leaves the latest 200 entries");
     await change("targets", {
       id: targetId,
       cursor: page.length ? sourceEntryId(page.at(-1)) : null,
@@ -32,9 +38,10 @@ export function createIntake({
       ((!force || retryAuth) && target.nextPoll > clock())
     )
       return;
-    let page;
+    let page, payload;
     try {
-      page = pageEntries(await gateway.tail(targetId));
+      payload = await gateway.tail(targetId);
+      page = pageEntries(payload);
     } catch (error) {
       const coverage =
           error.name === "ZodError" || /coverage/.test(error.message),
@@ -53,11 +60,24 @@ export function createIntake({
       });
       return;
     }
+    // An incomplete page ends before a row the backend sent without a body. `current` is then the
+    // last complete row, so the cursor stops there and the target keeps polling in backoff.
+    const incomplete = Boolean(transcriptIncomplete(payload?.transcript ?? payload));
     const current = page.length ? sourceEntryId(page.at(-1)) : null;
     const index =
       target.cursor === null
         ? -1
         : page.findIndex((e) => sourceEntryId(e) === target.cursor);
+    if (incomplete && target.cursor !== null && index === -1) {
+      // The cursor may sit behind the missing row rather than outside the window: not a proven gap.
+      await change("targets", {
+        ...target,
+        state: "backoff",
+        reason: "transcript-incomplete",
+        nextPoll: clock() + INCOMPLETE_RETRY_MS,
+      });
+      return;
+    }
     if (
       (target.cursor !== null && index === -1) ||
       (target.cursor === null && page.length === 200)
@@ -208,11 +228,12 @@ export function createIntake({
     }
     target = {
       ...target,
-      cursor: current,
-      reason: null,
-      state: "running",
+      // A null cursor on an empty prefix stays null rather than skipping the unread rows.
+      cursor: incomplete && current === null ? target.cursor : current,
+      reason: incomplete ? "transcript-incomplete" : null,
+      state: incomplete ? "backoff" : "running",
       failures: 0,
-      nextPoll: 0,
+      nextPoll: incomplete ? clock() + INCOMPLETE_RETRY_MS : 0,
     };
     try {
       await state.commit([...changes, op("targets", target)]);

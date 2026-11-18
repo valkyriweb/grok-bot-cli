@@ -22312,9 +22312,27 @@ var __webpack_modules__ = {
             });
         }
         function transcriptPage(response) {
-            const rows = response.entries ?? [];
-            const entries = rows.map((row)=>{
-                if (!row.body) throw new Error("Backend transcript entry body unavailable; cannot return a complete page");
+            const rows = (response.entries ?? []).map((row)=>{
+                const seq = typeof row?.seq === "number" || typeof row?.seq === "string" && row.seq.trim() ? Number(row.seq) : NaN;
+                if (!Number.isFinite(seq)) throw new Error("Backend transcript entry has no valid seq; cannot order the page");
+                return {
+                    row,
+                    seq
+                };
+            }).sort((a, b)=>a.seq - b.seq);
+            const entries = [];
+            for (const { row, seq } of rows){
+                if (!row.body) {
+                    return {
+                        entries,
+                        incomplete: {
+                            seq,
+                            ...typeof row.entryId === "string" && row.entryId ? {
+                                entryId: row.entryId
+                            } : {}
+                        }
+                    };
+                }
                 let entry;
                 try {
                     entry = JSON.parse(Buffer.from(row.body, "base64").toString("utf8"));
@@ -22323,14 +22341,14 @@ var __webpack_modules__ = {
                 if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof id !== "string" || !id) {
                     throw new Error("Backend transcript contains an invalid entry body");
                 }
-                return {
+                entries.push({
                     ...entry,
                     id,
-                    seq: Number(row.seq)
-                };
-            });
+                    seq
+                });
+            }
             return {
-                entries: entries.sort((a, b)=>a.seq - b.seq)
+                entries
             };
         }
         __webpack_require__.d(__webpack_exports__, {
@@ -25501,6 +25519,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             return body;
         }
         const asleep = (state)=>state === 2 || state === "SAND_BOX_RUN_STATE_HIBERNATED";
+        const running = (state)=>state === "SAND_BOX_RUN_STATE_RUNNING";
         function parkedError() {
             return new GatewayError("Grok Bot box is parked; use backend route", {
                 status: 409,
@@ -25513,7 +25532,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 teamId
             };
             const { state } = await backendJson("GetSandBoxRunState", credentials, {}, signal);
-            const parked = asleep(state);
+            const parked = !running(state);
             const timeout = parked ? AbortSignal.timeout(2500) : gatewayDeadline(signal);
             const deadline = parked && signal ? AbortSignal.any([
                 signal,
@@ -26055,7 +26074,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const rec = await resolveRef(session, ref);
             if (reconnectStates.has(session)) {
                 const page = await readTail(session, rec, 200);
-                if (!page.entries.some((e)=>e.id === rootId)) throw new GatewayError("Thread root not found in the latest 200 transcript entries");
+                if (!page.entries.some((e)=>e.id === rootId)) {
+                    throw new GatewayError(page.incomplete ? "Thread root not found before the transcript entry whose body the backend omitted" : "Thread root not found in the latest 200 transcript entries");
+                }
                 const ids = new Set([
                     rootId
                 ]);
@@ -26067,7 +26088,10 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 return {
                     target: rec,
                     thread: {
-                        entries
+                        entries,
+                        ...page.incomplete ? {
+                            incomplete: page.incomplete
+                        } : {}
                     }
                 };
             }
@@ -26987,13 +27011,16 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         var _transcript_js__rspack_import_2 = __webpack_require__("./src/core/transcript.js");
         var _records_js__rspack_import_0 = __webpack_require__("./src/core/relay/records.js");
         var _grok_approvals_js__rspack_import_1 = __webpack_require__("./src/core/grok-approvals.js");
+        const INCOMPLETE_RETRY_MS = 30000;
         function createIntake({ state, gateway, clock, newRecord, stoppedBindings }) {
             const change = (section, value)=>state.commit([
                     (0, _records_js__rspack_import_0.op)(section, value)
                 ]);
             async function baseline(targetId) {
                 if (state.read().targets[targetId]) return;
-                const page = (0, _records_js__rspack_import_0.ci)(await gateway.tail(targetId));
+                const payload = await gateway.tail(targetId);
+                const page = (0, _records_js__rspack_import_0.ci)(payload);
+                if ((0, _transcript_js__rspack_import_2.zM)(payload?.transcript ?? payload)) throw new Error("Transcript coverage incomplete: the backend omitted an entry body; retry once it leaves the latest 200 entries");
                 await change("targets", {
                     id: targetId,
                     cursor: page.length ? (0, _transcript_js__rspack_import_2.p2)(page.at(-1)) : null,
@@ -27008,9 +27035,10 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 let target = state.read().targets[targetId];
                 const retryAuth = target.reason === "auth";
                 if (target.state === "paused" && !retryAuth || (!force || retryAuth) && target.nextPoll > clock()) return;
-                let page;
+                let page, payload;
                 try {
-                    page = (0, _records_js__rspack_import_0.ci)(await gateway.tail(targetId));
+                    payload = await gateway.tail(targetId);
+                    page = (0, _records_js__rspack_import_0.ci)(payload);
                 } catch (error) {
                     const coverage = error.name === "ZodError" || /coverage/.test(error.message), auth = [
                         401,
@@ -27025,8 +27053,18 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                     });
                     return;
                 }
+                const incomplete = Boolean((0, _transcript_js__rspack_import_2.zM)(payload?.transcript ?? payload));
                 const current = page.length ? (0, _transcript_js__rspack_import_2.p2)(page.at(-1)) : null;
                 const index = target.cursor === null ? -1 : page.findIndex((e)=>(0, _transcript_js__rspack_import_2.p2)(e) === target.cursor);
+                if (incomplete && target.cursor !== null && index === -1) {
+                    await change("targets", {
+                        ...target,
+                        state: "backoff",
+                        reason: "transcript-incomplete",
+                        nextPoll: clock() + INCOMPLETE_RETRY_MS
+                    });
+                    return;
+                }
                 if (target.cursor !== null && index === -1 || target.cursor === null && page.length === 200) {
                     await change("targets", {
                         ...target,
@@ -27164,11 +27202,11 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 }
                 target = {
                     ...target,
-                    cursor: current,
-                    reason: null,
-                    state: "running",
+                    cursor: incomplete && current === null ? target.cursor : current,
+                    reason: incomplete ? "transcript-incomplete" : null,
+                    state: incomplete ? "backoff" : "running",
                     failures: 0,
-                    nextPoll: 0
+                    nextPoll: incomplete ? clock() + INCOMPLETE_RETRY_MS : 0
                 };
                 try {
                     await state.commit([
@@ -28476,7 +28514,24 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return fallback;
         }
-        function transcriptDelta(payload, { after, limit = 40 } = {}) {
+        function transcriptIncomplete(payload) {
+            const mark = payload && typeof payload === "object" ? payload.incomplete : undefined;
+            return mark && typeof mark === "object" ? mark : undefined;
+        }
+        function incompleteNote(payload) {
+            const mark = transcriptIncomplete(payload);
+            if (!mark) return "";
+            return "transcript incomplete: entry " + (mark.entryId || "seq " + mark.seq) + " has no body from the backend; it and later entries are not shown";
+        }
+        function transcriptDelta(payload, options = {}) {
+            const delta = completeDelta(payload, options);
+            const incomplete = transcriptIncomplete(payload);
+            return incomplete ? {
+                ...delta,
+                incomplete
+            } : delta;
+        }
+        function completeDelta(payload, { after, limit = 40 } = {}) {
             const bounded = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200);
             const page = transcriptEntries(payload).slice(-bounded);
             if (after === undefined) {
@@ -28516,7 +28571,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         __webpack_require__.d(__webpack_exports__, {
             p2: ()=>sourceEntryId,
             u0: ()=>entryText,
-            xw: ()=>transcriptEntries
+            xw: ()=>transcriptEntries,
+            zM: ()=>transcriptIncomplete
         });
     },
     "./src/core/url-policy.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {

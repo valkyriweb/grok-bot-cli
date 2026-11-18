@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -125,6 +126,46 @@ test("parked desktop uses backend for roster, sessions, transcript and confirmed
     await assert.rejects(readBox(session), /box is parked; use backend route/);
     assert.deepEqual(methods.slice(-2), ["GetSandBoxRunState", "EnsureSandBox"]);
   }
+});
+
+test("a box whose run state is not positively running is never woken", async t => {
+  const f = fixture(t);
+  rmSync(f.descriptor);
+  const session = await connectGateway(f);
+  for (const state of [undefined, null, "", "SAND_BOX_RUN_STATE_UNSPECIFIED", "SAND_BOX_RUN_STATE_STOPPING", "SAND_BOX_RUN_STATE_FUTURE", 0, 1, 7]) {
+    const bodies = [];
+    const mock = t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url.endsWith("/GetSandBoxRunState")) return Response.json(state === undefined ? {} : { state });
+      if (url.endsWith("/EnsureSandBox")) {
+        bodies.push(JSON.parse(options.body));
+        return Response.json({}, { status: 503 });
+      }
+      assert.fail(url);
+    });
+    await assert.rejects(readBox(session), /box is parked; use backend route/, String(state));
+    assert.deepEqual(bodies, [{ supportsAsleepBox: true, wake: false }], String(state));
+    mock.mock.restore();
+  }
+});
+
+test("backend reads refuse a redirect and never contact its destination", async t => {
+  const f = fixture(t);
+  rmSync(f.descriptor);
+  const hits = [];
+  const server = createServer((req, res) => {
+    hits.push({ url: req.url, authorization: req.headers.authorization });
+    if (req.url === "/escaped") return res.end("{}");
+    res.writeHead(307, { location: "/escaped" }).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  process.env.CURSOR_API_BASE_URL = "http://127.0.0.1:" + server.address().port;
+  const session = await connectGateway(f);
+  await assert.rejects(listAgents(session));
+  await assert.rejects(listAgentSessions(session, "one"));
+  await assert.rejects(getTranscriptTail(session, "one", 10));
+  assert.ok(hits.length >= 1);
+  assert.ok(hits.every(hit => hit.url.startsWith("/aiserver.v1.GrokBotService/")));
 });
 
 test("hibernated read refreshes active credentials, team and routing headers without rewriting app data", async (t) => {

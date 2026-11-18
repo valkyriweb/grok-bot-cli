@@ -1,4 +1,4 @@
-import { entryText, transcriptEntries } from "./transcript.js";
+import { entryText, incompleteNote, transcriptEntries } from "./transcript.js";
 
 /** Strip CSI/OSC and other C0/C1 controls so thread fields cannot drive the terminal. */
 function stripTerminalControls(text) {
@@ -50,8 +50,9 @@ export function formatTranscript(out, { full = false } = {}) {
   const payload = out.transcript || out.thread || {};
   const entries = transcriptEntries(payload);
   const header = (rec.isGroup ? "group" : "bot") + "  " + rec.name + "\n    " + rec.id;
+  const note = incompleteNote(payload);
   if (!Array.isArray(entries) || entries.length === 0) {
-    return header + "\n    (no messages)";
+    return header + "\n    (no messages)" + (note ? "\n\n" + note : "");
   }
   const lines = [header, ""];
   for (const e of entries) {
@@ -60,6 +61,7 @@ export function formatTranscript(out, { full = false } = {}) {
     const id = e.id || "";
     lines.push("[" + role + (id ? " " + id : "") + "] " + (full ? text : truncateCliText(text)));
   }
+  if (note) lines.push("", note);
   return lines.join("\n");
 }
 

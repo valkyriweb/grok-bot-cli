@@ -17,17 +17,27 @@ export function backendPost(method, { accessToken, teamId }, body, signal, conte
 }
 
 // gbapp.txt:1738 (ProtoJSON bytes), :3867 (UTF-8 JSON entry bodies).
+// A row without a body (body_omitted, blob-only) ends the page: callers get the complete rows
+// before it, oldest first, and must not read or advance past `incomplete.seq`.
 export function transcriptPage(response) {
-  const rows = response.entries ?? [];
-  const entries = rows.map(row => {
-    if (!row.body) throw new Error("Backend transcript entry body unavailable; cannot return a complete page");
+  const rows = (response.entries ?? []).map(row => {
+    // Number(null) and Number("") are 0, which would sort a seq-less row first.
+    const seq = typeof row?.seq === "number" || (typeof row?.seq === "string" && row.seq.trim()) ? Number(row.seq) : NaN;
+    if (!Number.isFinite(seq)) throw new Error("Backend transcript entry has no valid seq; cannot order the page");
+    return { row, seq };
+  }).sort((a, b) => a.seq - b.seq);
+  const entries = [];
+  for (const { row, seq } of rows) {
+    if (!row.body) {
+      return { entries, incomplete: { seq, ...(typeof row.entryId === "string" && row.entryId ? { entryId: row.entryId } : {}) } };
+    }
     let entry;
     try { entry = JSON.parse(Buffer.from(row.body, "base64").toString("utf8")); } catch { /* invalid entry */ }
     const id = entry?.id || row.entryId;
     if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof id !== "string" || !id) {
       throw new Error("Backend transcript contains an invalid entry body");
     }
-    return { ...entry, id, seq: Number(row.seq) };
-  });
-  return { entries: entries.sort((a, b) => a.seq - b.seq) };
+    entries.push({ ...entry, id, seq });
+  }
+  return { entries };
 }

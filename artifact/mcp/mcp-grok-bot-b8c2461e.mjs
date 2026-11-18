@@ -12366,7 +12366,7 @@ var __webpack_modules__ = {
             const entries = (0, _gbot_js__rspack_import_2.xw)({
                 entries: delta.entries
             });
-            const summary = delta.gapReset ? `${delta.entryCount} entries; gap reset` : after === undefined ? `${delta.entryCount} entries` : `${delta.entryCount} new`;
+            const summary = (delta.gapReset ? `${delta.entryCount} entries; gap reset` : after === undefined ? `${delta.entryCount} entries` : `${delta.entryCount} new`) + (delta.incomplete ? "; transcript incomplete, later entries not shown" : '');
             const receipt = {
                 cursor: delta.cursor,
                 entryCount: delta.entryCount,
@@ -62112,9 +62112,27 @@ var __webpack_modules__ = {
             });
         }
         function transcriptPage(response) {
-            const rows = response.entries ?? [];
-            const entries = rows.map((row)=>{
-                if (!row.body) throw new Error("Backend transcript entry body unavailable; cannot return a complete page");
+            const rows = (response.entries ?? []).map((row)=>{
+                const seq = typeof row?.seq === "number" || typeof row?.seq === "string" && row.seq.trim() ? Number(row.seq) : NaN;
+                if (!Number.isFinite(seq)) throw new Error("Backend transcript entry has no valid seq; cannot order the page");
+                return {
+                    row,
+                    seq
+                };
+            }).sort((a, b)=>a.seq - b.seq);
+            const entries = [];
+            for (const { row, seq } of rows){
+                if (!row.body) {
+                    return {
+                        entries,
+                        incomplete: {
+                            seq,
+                            ...typeof row.entryId === "string" && row.entryId ? {
+                                entryId: row.entryId
+                            } : {}
+                        }
+                    };
+                }
                 let entry;
                 try {
                     entry = JSON.parse(Buffer.from(row.body, "base64").toString("utf8"));
@@ -62123,14 +62141,14 @@ var __webpack_modules__ = {
                 if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof id !== "string" || !id) {
                     throw new Error("Backend transcript contains an invalid entry body");
                 }
-                return {
+                entries.push({
                     ...entry,
                     id,
-                    seq: Number(row.seq)
-                };
-            });
+                    seq
+                });
+            }
             return {
-                entries: entries.sort((a, b)=>a.seq - b.seq)
+                entries
             };
         }
         __webpack_require__.d(__webpack_exports__, {
@@ -65429,8 +65447,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const payload = out.transcript || out.thread || {};
             const entries = transcriptEntries(payload);
             const header = (rec.isGroup ? "group" : "bot") + "  " + rec.name + "\n    " + rec.id;
+            const note = incompleteNote(payload);
             if (!Array.isArray(entries) || entries.length === 0) {
-                return header + "\n    (no messages)";
+                return header + "\n    (no messages)" + (note ? "\n\n" + note : "");
             }
             const lines = [
                 header,
@@ -65442,6 +65461,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 const id = e.id || "";
                 lines.push("[" + role + (id ? " " + id : "") + "] " + (full ? text : truncateCliText(text)));
             }
+            if (note) lines.push("", note);
             return lines.join("\n");
         }
         function truncateCliText(text, max = 400) {
@@ -65670,6 +65690,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             return body;
         }
         const asleep = (state)=>state === 2 || state === "SAND_BOX_RUN_STATE_HIBERNATED";
+        const running = (state)=>state === "SAND_BOX_RUN_STATE_RUNNING";
         function parkedError() {
             return new GatewayError("Grok Bot box is parked; use backend route", {
                 status: 409,
@@ -65682,7 +65703,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 teamId
             };
             const { state } = await backendJson("GetSandBoxRunState", credentials, {}, signal);
-            const parked = asleep(state);
+            const parked = !running(state);
             const timeout = parked ? AbortSignal.timeout(2500) : gatewayDeadline(signal);
             const deadline = parked && signal ? AbortSignal.any([
                 signal,
@@ -66224,7 +66245,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const rec = await resolveRef(session, ref);
             if (reconnectStates.has(session)) {
                 const page = await readTail(session, rec, 200);
-                if (!page.entries.some((e)=>e.id === rootId)) throw new GatewayError("Thread root not found in the latest 200 transcript entries");
+                if (!page.entries.some((e)=>e.id === rootId)) {
+                    throw new GatewayError(page.incomplete ? "Thread root not found before the transcript entry whose body the backend omitted" : "Thread root not found in the latest 200 transcript entries");
+                }
                 const ids = new Set([
                     rootId
                 ]);
@@ -66236,7 +66259,10 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 return {
                     target: rec,
                     thread: {
-                        entries
+                        entries,
+                        ...page.incomplete ? {
+                            incomplete: page.incomplete
+                        } : {}
                     }
                 };
             }
@@ -67054,7 +67080,24 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return fallback;
         }
-        function transcriptDelta(payload, { after, limit = 40 } = {}) {
+        function transcriptIncomplete(payload) {
+            const mark = payload && typeof payload === "object" ? payload.incomplete : undefined;
+            return mark && typeof mark === "object" ? mark : undefined;
+        }
+        function incompleteNote1(payload) {
+            const mark = transcriptIncomplete(payload);
+            if (!mark) return "";
+            return "transcript incomplete: entry " + (mark.entryId || "seq " + mark.seq) + " has no body from the backend; it and later entries are not shown";
+        }
+        function transcriptDelta(payload, options = {}) {
+            const delta = completeDelta(payload, options);
+            const incomplete = transcriptIncomplete(payload);
+            return incomplete ? {
+                ...delta,
+                incomplete
+            } : delta;
+        }
+        function completeDelta(payload, { after, limit = 40 } = {}) {
             const bounded = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200);
             const page = transcriptEntries1(payload).slice(-bounded);
             if (after === undefined) {

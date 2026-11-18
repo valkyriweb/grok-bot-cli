@@ -78,7 +78,7 @@ export default async function thread({ input }: CliRouteProps<typeof inputSchema
     const delta = transcriptDelta(out.transcript, { after: input.after, limit: input.limit });
     const selected = {
       ...out,
-      transcript: { entries: delta.entries },
+      transcript: { entries: delta.entries, ...(delta.incomplete ? { incomplete: delta.incomplete } : {}) },
       cursor: delta.cursor,
       entryCount: delta.entryCount,
       gapReset: delta.gapReset,

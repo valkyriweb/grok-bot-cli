@@ -58,7 +58,28 @@ function lastSourceId(entries, fallback = "") {
   return fallback;
 }
 
-export function transcriptDelta(payload, { after, limit = 40 } = /** @type {{ after?: string, limit?: number }} */ ({})) {
+/** Set when the source stopped at an entry without a body; `entries` then end before it. */
+export function transcriptIncomplete(payload) {
+  const mark = payload && typeof payload === "object" ? payload.incomplete : undefined;
+  return mark && typeof mark === "object" ? mark : undefined;
+}
+
+export function incompleteNote(payload) {
+  const mark = transcriptIncomplete(payload);
+  if (!mark) return "";
+  return "transcript incomplete: entry " + (mark.entryId || "seq " + mark.seq) + " has no body from the backend; it and later entries are not shown";
+}
+
+// The cursor is always an id from `payload.entries`, which an incomplete page ends before its
+// first missing row, so a cursor never passes that row.
+/** @returns {{ cursor: string, entries: any[], entryCount: number, gapReset: boolean, incomplete?: { seq: number, entryId?: string } }} */
+export function transcriptDelta(payload, options = /** @type {{ after?: string, limit?: number }} */ ({})) {
+  const delta = completeDelta(payload, options);
+  const incomplete = transcriptIncomplete(payload);
+  return incomplete ? { ...delta, incomplete } : delta;
+}
+
+function completeDelta(payload, { after, limit = 40 } = /** @type {{ after?: string, limit?: number }} */ ({})) {
   const bounded = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200);
   const page = transcriptEntries(payload).slice(-bounded);
   if (after === undefined) {

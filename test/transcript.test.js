@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { transcriptPage } from "../src/core/backend-rpc.js";
 import { formatTranscript } from "../src/core/format.js";
 import { entryText, sourceEntryId, transcriptDelta, transcriptEntries } from "../src/core/transcript.js";
 
@@ -92,4 +93,38 @@ test("transcript delta resets an unknown cursor with one bounded snapshot", () =
   assert.equal(delta.entryCount, 40);
   assert.deepEqual(delta.entries, entries.slice(-40));
   assert.equal(delta.cursor, "m45");
+});
+
+const backendRow = (seq, id, extra = {}) => ({ seq, entryId: id, body: Buffer.from(JSON.stringify({ id, text: id })).toString("base64"), ...extra });
+
+test("backend transcript rows are returned oldest first whatever order they arrive in", () => {
+  const page = transcriptPage({ entries: [backendRow("10", "c"), backendRow("2", "a"), backendRow(3, "b")] });
+  assert.deepEqual(page.entries.map(e => [e.id, e.seq]), [["a", 2], ["b", 3], ["c", 10]]);
+  assert.equal(page.incomplete, undefined);
+  assert.deepEqual(transcriptPage({}), { entries: [] });
+});
+
+test("a backend row without a body ends the page and the cursor stays before it", () => {
+  for (const missing of [{ body: undefined, bodyOmitted: true }, { body: "", blobId: "blob" }]) {
+    const page = transcriptPage({ entries: [backendRow("4", "d"), backendRow("3", "c", missing), backendRow("1", "a"), backendRow("2", "b")] });
+    assert.deepEqual(page.entries.map(e => e.id), ["a", "b"]);
+    assert.deepEqual(page.incomplete, { seq: 3, entryId: "c" });
+    assert.deepEqual(transcriptDelta(page, { after: "a" }), {
+      cursor: "b", entries: [page.entries[1]], entryCount: 1, gapReset: false, incomplete: { seq: 3, entryId: "c" },
+    });
+    assert.equal(transcriptDelta(page, { after: "b" }).cursor, "b");
+    assert.equal(transcriptDelta(page).cursor, "b");
+    assert.match(formatTranscript({ target: { id: "bot", name: "Bot" }, transcript: page }),
+      /\[msg b\] b\n\ntranscript incomplete: entry c has no body from the backend; it and later entries are not shown$/);
+  }
+  const first = transcriptPage({ entries: [backendRow("1", "a", { body: undefined, entryId: undefined })] });
+  assert.deepEqual(first, { entries: [], incomplete: { seq: 1 } });
+  assert.equal(transcriptDelta(first).cursor, "");
+  assert.match(formatTranscript({ target: { id: "bot", name: "Bot" }, transcript: first }), /\(no messages\)\n\ntranscript incomplete: entry seq 1 /);
+});
+
+test("backend transcript rows with a non-finite seq are rejected", () => {
+  for (const seq of [undefined, null, "", " ", "abc", NaN, Infinity, "Infinity", {}]) {
+    assert.throws(() => transcriptPage({ entries: [backendRow("1", "a"), backendRow(seq, "b")] }), /no valid seq/, String(seq));
+  }
 });

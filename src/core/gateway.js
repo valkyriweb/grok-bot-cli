@@ -142,6 +142,9 @@ async function backendJson(method, credentials, request, signal, deadline = gate
 
 // gbapp.txt:1738: Get...Response.state differs from Ensure...Response.run_state.
 const asleep = state => state === 2 || state === "SAND_BOX_RUN_STATE_HIBERNATED";
+// A bare EnsureSandBox {} wakes the box, so only a positively running box gets one. The numeric
+// value of RUNNING is unconfirmed; a numeric state is treated as parked.
+const running = state => state === "SAND_BOX_RUN_STATE_RUNNING";
 function parkedError() {
   return new GatewayError("Grok Bot box is parked; use backend route", { status: 409, method: "EnsureSandBox" });
 }
@@ -149,7 +152,7 @@ function parkedError() {
 async function ensureSandbox(accessToken, { signal, teamId } = {}) {
   const credentials = { accessToken, teamId };
   const { state } = await backendJson("GetSandBoxRunState", credentials, {}, signal);
-  const parked = asleep(state);
+  const parked = !running(state);
   const timeout = parked ? AbortSignal.timeout(2500) : gatewayDeadline(signal);
   const deadline = parked && signal ? AbortSignal.any([signal, timeout]) : timeout;
   let body;
@@ -611,14 +614,18 @@ export async function getThread(session, ref, rootId) {
   const rec = await resolveRef(session, ref);
   if (reconnectStates.has(session)) {
     const page = await readTail(session, rec, 200);
-    if (!page.entries.some(e => e.id === rootId)) throw new GatewayError("Thread root not found in the latest 200 transcript entries");
+    if (!page.entries.some(e => e.id === rootId)) {
+      throw new GatewayError(page.incomplete
+        ? "Thread root not found before the transcript entry whose body the backend omitted"
+        : "Thread root not found in the latest 200 transcript entries");
+    }
     const ids = new Set([rootId]);
     const entries = page.entries.filter(e => {
       if (e.id !== rootId && !ids.has(e.replyTo)) return false;
       ids.add(e.id);
       return true;
     });
-    return { target: rec, thread: { entries } };
+    return { target: rec, thread: { entries, ...(page.incomplete ? { incomplete: page.incomplete } : {}) } };
   }
   const data = await gatewayCall(session, "getAgentThread", { id: rec.id, rootId });
   return { target: rec, thread: data };
