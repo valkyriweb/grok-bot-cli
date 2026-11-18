@@ -24,6 +24,8 @@ export const config = {
       limit: { default: 40, description: 'How many trailing entries to return (1-200)', type: 'number' },
       noHistory: { description: 'Skip local history for this command', type: 'boolean' },
       root: { description: 'Read one rooted thread by message id', type: 'string' },
+      sessions: { description: 'List available backend session ids for this bot', type: 'boolean' },
+      session: { description: 'Read this backend session instead of the default', type: 'string' },
       target: { type: 'string' },
     },
     required: ['target'],
@@ -40,15 +42,23 @@ export const inputSchema = backendFlagsSchema
     limit: z.number().int().min(1).max(200).default(40),
     noHistory: z.boolean().default(false),
     root: z.string().min(1).optional(),
+    sessions: z.boolean().optional(),
+    session: z.string().min(1).optional(),
     target: z.string().min(1),
   })
   .strict()
+  .refine(i => !i.sessions || !(i.root || i.after || i.session), '--sessions cannot be combined with entry selectors')
+  .refine(i => !i.session || !i.root, '--session cannot be combined with --root')
   .refine((input) => input.after === undefined || input.root === undefined, '--after cannot be combined with --root');
 
 export const resultSchema = z.record(z.string(), z.json());
 
 export default async function thread({ input }: CliRouteProps<typeof inputSchema>) {
   const backend = await openBackendFromInput(input);
+  if (input.sessions) {
+    const result = await backend.sessions(input.target);
+    return <Agent.Result value={result}><Agent.Text>{result.sessions.map((s: { sessionId?: string }) => s.sessionId || '(main)').join('\n')}</Agent.Text></Agent.Result>;
+  }
   if (input.root !== undefined) {
     const rooted = await backend.thread(input.target, input.root);
     saveHistory(rooted, {
@@ -63,7 +73,7 @@ export default async function thread({ input }: CliRouteProps<typeof inputSchema
       </Agent.Result>
     );
   }
-  const out = await backend.transcript(input.target, input.limit);
+  const out = await backend.transcript(input.target, input.limit, input.session);
   if (input.after !== undefined) {
     const delta = transcriptDelta(out.transcript, { after: input.after, limit: input.limit });
     const selected = {

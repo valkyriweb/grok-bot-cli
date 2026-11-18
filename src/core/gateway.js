@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ensureSandboxHeaders, headersFromEnsureSandbox, headersFromEnv, mergeGatewayHeaders, normalizeHeaderMap, requestHeaders } from "./headers.js";
+import { backendPost, transcriptPage } from "./backend-rpc.js";
+import { headersFromEnsureSandbox, headersFromEnv, mergeGatewayHeaders, normalizeHeaderMap, requestHeaders } from "./headers.js";
 import { grokBotActiveAccountKey, hasGrokBotAppCredentials, hasGrokBotGatewaySession, loadGrokBotAppCredentials, loadGrokBotGatewaySession } from "./app-session.js";
 import { encodeSendRequest, refusalMessage } from "./backend-send.js";
 import { AVATAR_COLORS, AVATAR_SHAPES, MAX_GROUP_MEMBERS } from "./store.js";
@@ -33,13 +34,6 @@ function assertGatewayActive(signal) {
 function gatewayDeadline(signal) {
   const timeout = AbortSignal.timeout(GATEWAY_TIMEOUT_MS);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
-function backendBase() {
-  return (
-    process.env.CURSOR_API_BASE_URL ||
-    "https://api2.cursor.sh"
-  ).replace(/\/$/, "");
 }
 
 function accessTokenFromEnv() {
@@ -127,18 +121,11 @@ function pick(obj, ...keys) {
   return undefined;
 }
 
-async function ensureSandbox(accessToken, { signal, teamId } = {}) {
+async function backendJson(method, credentials, request, signal, deadline = gatewayDeadline(signal)) {
   assertGatewayActive(signal);
-  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.GrokBotService/EnsureSandBox";
   let res, body;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      redirect: "error",
-      signal: gatewayDeadline(signal),
-      headers: { ...ensureSandboxHeaders(accessToken), ...(teamId === undefined ? {} : { "x-cursor-team-id": teamId }) },
-      body: "{}",
-    });
+    res = await backendPost(method, credentials, JSON.stringify(request), deadline);
     body = await readJson(res);
   } catch (error) {
     assertGatewayActive(signal);
@@ -147,8 +134,33 @@ async function ensureSandbox(accessToken, { signal, teamId } = {}) {
   assertGatewayActive(signal);
   if (!res.ok) {
     const detail = body.message || body.error || body.raw || res.statusText;
-    throw new GatewayError("EnsureSandBox failed: " + res.status + " " + redactSecrets(detail), { status: res.status, method: "EnsureSandBox" });
+    throw new GatewayError(method + " failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), { status: res.status, method });
   }
+  if (body.raw !== undefined) throw new GatewayError(method + " returned invalid JSON");
+  return body;
+}
+
+// gbapp.txt:1738: Get...Response.state differs from Ensure...Response.run_state.
+const asleep = state => state === 2 || state === "SAND_BOX_RUN_STATE_HIBERNATED";
+function parkedError() {
+  return new GatewayError("Grok Bot box is parked; use backend route", { status: 409, method: "EnsureSandBox" });
+}
+
+async function ensureSandbox(accessToken, { signal, teamId } = {}) {
+  const credentials = { accessToken, teamId };
+  const { state } = await backendJson("GetSandBoxRunState", credentials, {}, signal);
+  const parked = asleep(state);
+  const timeout = parked ? AbortSignal.timeout(2500) : gatewayDeadline(signal);
+  const deadline = parked && signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let body;
+  try {
+    body = await backendJson("EnsureSandBox", credentials, parked ? { supportsAsleepBox: true, wake: false } : {}, signal, deadline);
+  } catch (error) {
+    assertGatewayActive(signal);
+    if (parked && (timeout.aborted || error.status === 503)) throw parkedError();
+    throw error;
+  }
+  if (asleep(body.runState)) throw parkedError();
   const gatewayUrl = pick(body, "gatewayUrl", "gateway_url");
   const gatewayToken = pick(body, "gatewayToken", "gateway_token");
   if (!gatewayUrl || !gatewayToken) {
@@ -161,30 +173,23 @@ export async function connectGateway({ signal, appSessionOptions } = {}) {
   assertGatewayActive(signal);
   const override = gatewayOverride();
   if (override) return override;
-  const fromApp = sessionFromApp(appSessionOptions);
-  if (fromApp) {
-    // Malformed account metadata disables reconnect, not the cached session.
-    let accountKey = null;
-    try { accountKey = grokBotActiveAccountKey(appSessionOptions); } catch { /* no safe reconnect identity */ }
-    if (accountKey) reconnectStates.set(fromApp, { accountKey, appSessionOptions, generation: 0, pending: null });
-    return fromApp;
-  }
   const token = accessTokenFromEnv();
-  if (!token) {
-    const credentials = loadGrokBotAppCredentials(appSessionOptions);
-    if (credentials) {
-      const session = await ensureSandbox(credentials.accessToken, { signal, teamId: credentials.teamId });
-      if (grokBotActiveAccountKey(appSessionOptions) !== credentials.accountKey) {
-        throw new GatewayError("Grok Bot active account changed during reconnect; refreshed route discarded.");
-      }
-      assertGatewayActive(signal);
-      reconnectStates.set(session, { accountKey: credentials.accountKey, appSessionOptions, generation: 0, pending: null });
-      return session;
+  const descriptor = hasGrokBotGatewaySession(appSessionOptions);
+  let accountKey;
+  if (!token || descriptor) {
+    try { accountKey = grokBotActiveAccountKey(appSessionOptions); } catch (error) {
+      if (!descriptor) throw error;
+      // A legacy descriptor can still work without usable account metadata.
     }
-    throw new GatewayError("Set CURSOR_ACCESS_TOKEN, or GROK_BOT_GATEWAY_URL + GROK_BOT_GATEWAY_TOKEN. Do not use a Cursor dashboard API key.");
   }
-  const session = await ensureSandbox(token, { signal });
-  reconnectStates.set(session, { accessToken: token, generation: 0, pending: null });
+  if (!accountKey && descriptor) {
+    const cached = sessionFromApp(appSessionOptions);
+    if (cached) return cached;
+  }
+  if (!accountKey && !token) throw new GatewayError("Set CURSOR_ACCESS_TOKEN, or GROK_BOT_GATEWAY_URL + GROK_BOT_GATEWAY_TOKEN. Do not use a Cursor dashboard API key.");
+  const session = {};
+  reconnectStates.set(session, { accountKey, appSessionOptions, accessToken: accountKey ? undefined : token,
+    descriptor, generation: 0, pending: null });
   return session;
 }
 
@@ -193,13 +198,10 @@ async function refreshGateway(session, state, failedGeneration, signal) {
   if (state.generation !== failedGeneration) return;
   if (!state.pending) {
     const refresh = async () => {
-      const credentials = state.accountKey
-        ? loadGrokBotAppCredentials({ ...state.appSessionOptions, expectedAccountKey: state.accountKey })
-        : { accessToken: state.accessToken };
-      if (!credentials?.accessToken) {
-        throw new GatewayError("No matching credentials available to reconnect the hibernated gateway.");
-      }
-      const fresh = await ensureSandbox(credentials.accessToken, { signal, teamId: credentials.teamId });
+      const credentials = backendCredentials(session);
+      const cached = state.accountKey && state.descriptor && !session.gatewayUrl
+        ? sessionFromApp(state.appSessionOptions) : null;
+      const fresh = cached ?? await ensureSandbox(credentials.accessToken, { signal, teamId: credentials.teamId });
       if (state.accountKey && grokBotActiveAccountKey(state.appSessionOptions) !== state.accountKey) {
         throw new GatewayError("Grok Bot active account changed during reconnect; refreshed route discarded.");
       }
@@ -215,6 +217,8 @@ async function refreshGateway(session, state, failedGeneration, signal) {
 
 async function gatewayCall(session, method, body = {}, { signal, reconnected = false } = {}) {
   assertGatewayActive(signal);
+  const state = reconnectStates.get(session);
+  if (!session.gatewayUrl && state) await refreshGateway(session, state, state.generation, signal);
   const base = assertAllowedCredentialUrl(session.gatewayUrl, { kind: "gateway" });
   const url = base + "/api/" + method;
   // Cancellation can abort read/auth preflights. Once a prompt request starts,
@@ -296,6 +300,16 @@ function unwrapOne(data) {
 }
 
 export async function listAgents(session, { signal } = {}) {
+  const credentials = backendCredentials(session);
+  if (credentials) {
+    const data = await backendJson("ListGrokBotAgents", credentials, {}, signal);
+    return unwrapList(data).map(agent => {
+      const room = agent.kind === 2 || agent.kind === "GROK_BOT_AGENT_KIND_ROOM";
+      const record = asRecord({ ...agent, id: agent.agentId || agent.id, isGroup: room || undefined });
+      if (agent.viewerIsOwner === false && agent.viewerSessionId) record.viewerSessionId = agent.viewerSessionId;
+      return record;
+    }).filter(record => record.id);
+  }
   const data = await gatewayCall(session, "listAgents", {}, { signal });
   return unwrapList(data).map(asRecord).filter((r) => r && r.id);
 }
@@ -382,8 +396,12 @@ async function anyBotId(session) {
   return bot.id;
 }
 
+export async function agentSkills(session, id, options) {
+  return asSkills(await gatewayCall(session, "getAgentWorkflows", { id }, options));
+}
+
 export async function listSkills(session) {
-  return asSkills(await gatewayCall(session, "getAgentWorkflows", { id: await anyBotId(session) }));
+  return agentSkills(session, await anyBotId(session));
 }
 
 export async function addSkill(session, markdown) {
@@ -412,7 +430,7 @@ export async function addSkill(session, markdown) {
 
 export async function removeSkill(session, skillRef) {
   const id = await anyBotId(session);
-  const skills = asSkills(await gatewayCall(session, "getAgentWorkflows", { id }));
+  const skills = await agentSkills(session, id);
   const needle = String(skillRef).trim().toLowerCase();
   const matches = skills.filter((s) => s.id.toLowerCase() === needle || s.name.toLowerCase() === needle);
   if (matches.length === 0) throw new GatewayError(`No skill "${skillRef}".`);
@@ -492,30 +510,21 @@ export async function removeGroupMember(session, groupRef, memberRef) {
 
 // Sessions made from Cursor credentials (not a GROK_BOT_GATEWAY_URL override) send through the
 // backend; returns null when there are no such credentials so the gateway path still applies.
-async function backendSendPrompt(session, body, signal) {
+function backendCredentials(session) {
   const state = reconnectStates.get(session);
   if (!state) return null;
   const credentials = state.accountKey
     ? loadGrokBotAppCredentials({ ...state.appSessionOptions, expectedAccountKey: state.accountKey })
     : { accessToken: state.accessToken };
-  if (!credentials?.accessToken) return null;
+  if (!credentials?.accessToken) throw new GatewayError("No matching credentials available for the Grok Bot backend.");
+  return credentials;
+}
+
+async function backendSendPrompt(session, body, signal, sessionId) {
+  const credentials = backendCredentials(session);
+  if (!credentials) return null;
   const method = "SendGrokBotUserMessage";
-  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.GrokBotService/" + method;
-  const res = await fetch(url, {
-    method: "POST",
-    redirect: "error",
-    signal: gatewayDeadline(signal),
-    headers: {
-      ...ensureSandboxHeaders(credentials.accessToken),
-      "content-type": "application/proto",
-      "x-cursor-client-os": process.platform,
-      "x-cursor-client-source": "sand-desktop",
-      "x-ghost-mode": "true",
-      "x-request-id": randomUUID(),
-      ...(credentials.teamId === undefined ? {} : { "x-cursor-team-id": credentials.teamId }),
-    },
-    body: encodeSendRequest({ agentId: body.agentId, prompt: body.prompt, clientNonce: body.clientNonce }),
-  });
+  const res = await backendPost(method, credentials, encodeSendRequest({ ...body, sessionId }), gatewayDeadline(signal), "application/proto");
   const buf = new Uint8Array(await res.arrayBuffer());
   if (!res.ok) {
     throw new GatewayError(method + " failed: " + res.status + " " + redactSecrets(new TextDecoder().decode(buf).slice(0, 300)), { status: res.status, method });
@@ -536,7 +545,7 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
   if (extra.replyToId) body.replyToId = extra.replyToId;
   let data;
   try {
-    data = await backendSendPrompt(session, body, extra.signal)
+    data = await backendSendPrompt(session, body, extra.signal, rec.viewerSessionId)
       ?? await gatewayCall(session, "sendPrompt", body, { signal: extra.signal });
   } catch (err) {
     // Delivery states: the server answered no (rejected) vs the request may have landed (unknown).
@@ -554,7 +563,7 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
   // Current Grok Bot gateways answer `{ accepted: true }` without a messageId. A bare flag is not a
   // receipt, so look for our clientNonce in the transcript tail and use that entry's id instead.
   if (!messageId && data && typeof data === "object" && data.accepted === true) {
-    messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+    messageId = await transcriptEntryIdForNonce(session, rec, body.clientNonce, extra.signal);
   }
   // Only a confirmed receipt counts as accepted; anything else is unknown, never a silent accept.
   // ponytail: full send/execution correlation envelope stays in #37.
@@ -562,9 +571,9 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
 }
 
 // Best effort: any failure leaves the send `unknown` rather than throwing after the prompt left.
-async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal) {
+async function transcriptEntryIdForNonce(session, rec, clientNonce, signal) {
   try {
-    const data = await gatewayCall(session, "getAgentTranscriptTail", { id: agentId, limit: 20 }, { signal });
+    const data = await readTail(session, rec, 20, { signal });
     const entries = data && Array.isArray(data.entries) ? data.entries : [];
     const hit = entries.find((e) => e && e.clientNonce === clientNonce && typeof e.id === "string" && e.id);
     return hit ? hit.id : null;
@@ -573,15 +582,44 @@ async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal) 
   }
 }
 
-export async function getTranscriptTail(session, ref, limit = 40) {
+export async function listAgentSessions(session, ref) {
+  const rec = await resolveRef(session, ref);
+  const credentials = backendCredentials(session);
+  if (!credentials) throw new GatewayError("Listing sessions requires Cursor backend credentials");
+  const data = await backendJson("ListGrokBotAgentSessions", credentials, { agentId: rec.id });
+  return { target: rec, sessions: data.sessions ?? [] };
+}
+
+async function readTail(session, rec, limit, { signal, sessionId = rec.viewerSessionId } = {}) {
+  const credentials = backendCredentials(session);
+  if (!credentials) {
+    if (sessionId) throw new GatewayError("Reading a named session requires Cursor backend credentials");
+    return gatewayCall(session, "getAgentTranscriptTail", { id: rec.id, limit }, { signal });
+  }
+  return transcriptPage(await backendJson("ListGrokBotTranscriptEntries", credentials,
+    { agentId: rec.id, limit, ...(sessionId ? { sessionId } : {}) }, signal));
+}
+
+export async function getTranscriptTail(session, ref, limit = 40, sessionId) {
   const rec = await resolveRef(session, ref);
   const bounded = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200);
-  const data = await gatewayCall(session, "getAgentTranscriptTail", { id: rec.id, limit: bounded });
+  const data = await readTail(session, rec, bounded, { sessionId });
   return { target: rec, transcript: data };
 }
 
 export async function getThread(session, ref, rootId) {
   const rec = await resolveRef(session, ref);
+  if (reconnectStates.has(session)) {
+    const page = await readTail(session, rec, 200);
+    if (!page.entries.some(e => e.id === rootId)) throw new GatewayError("Thread root not found in the latest 200 transcript entries");
+    const ids = new Set([rootId]);
+    const entries = page.entries.filter(e => {
+      if (e.id !== rootId && !ids.has(e.replyTo)) return false;
+      ids.add(e.id);
+      return true;
+    });
+    return { target: rec, thread: { entries } };
+  }
   const data = await gatewayCall(session, "getAgentThread", { id: rec.id, rootId });
   return { target: rec, thread: data };
 }

@@ -23,13 +23,15 @@ const str = (field, text) => {
 };
 const num = (field, value) => [...varint(field << 3), ...varint(value)];
 
-export function encodeSendRequest({ agentId, prompt, clientNonce, sentAtMs = Date.now() }) {
+export function encodeSendRequest({ agentId, prompt, clientNonce, replyToId, sessionId, sentAtMs = Date.now() }) {
   return Uint8Array.from([
     ...str(1, agentId),
     ...str(2, clientNonce),
     ...str(3, prompt),
     ...num(4, sentAtMs),
+    ...(replyToId ? str(6, replyToId) : []),
     ...num(13, 1), // source: DESKTOP
+    ...(sessionId ? str(15, sessionId) : []),
     ...str(16, machineId),
     ...str(20, "en"),
   ]);

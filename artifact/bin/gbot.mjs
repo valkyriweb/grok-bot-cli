@@ -9778,6 +9778,14 @@ var __webpack_modules__ = {
                         description: 'Read one rooted thread by message id',
                         type: 'string'
                     },
+                    sessions: {
+                        description: 'List available backend session ids for this bot',
+                        type: 'boolean'
+                    },
+                    session: {
+                        description: 'Read this backend session instead of the default',
+                        type: 'string'
+                    },
                     target: {
                         type: 'string'
                     }
@@ -9798,11 +9806,22 @@ var __webpack_modules__ = {
             limit: zod__rspack_import_3.aig().int().min(1).max(200).default(40),
             noHistory: zod__rspack_import_3.zMY().default(false),
             root: zod__rspack_import_3.YjP().min(1).optional(),
+            sessions: zod__rspack_import_3.zMY().optional(),
+            session: zod__rspack_import_3.YjP().min(1).optional(),
             target: zod__rspack_import_3.YjP().min(1)
-        }).strict().refine((input)=>input.after === undefined || input.root === undefined, '--after cannot be combined with --root');
+        }).strict().refine((i)=>!i.sessions || !(i.root || i.after || i.session), '--sessions cannot be combined with entry selectors').refine((i)=>!i.session || !i.root, '--session cannot be combined with --root').refine((input)=>input.after === undefined || input.root === undefined, '--after cannot be combined with --root');
         const resultSchema = zod__rspack_import_3.g1P(zod__rspack_import_3.YjP(), zod__rspack_import_3.Pq9());
         async function thread({ input }) {
             const backend = await (0, _shared_js__rspack_import_2.FS)(input);
+            if (input.sessions) {
+                const result = await backend.sessions(input.target);
+                return (0, react_jsx_runtime__rspack_import_0.jsx)(_agent_bundle_runtime__rspack_import_4.g.Result, {
+                    value: result,
+                    children: (0, react_jsx_runtime__rspack_import_0.jsx)(_agent_bundle_runtime__rspack_import_4.g.Text, {
+                        children: result.sessions.map((s)=>s.sessionId || '(main)').join('\n')
+                    })
+                });
+            }
             if (input.root !== undefined) {
                 const rooted = await backend.thread(input.target, input.root);
                 (0, _core_history_js__rspack_import_1.QX)(rooted, {
@@ -9820,7 +9839,7 @@ var __webpack_modules__ = {
                     })
                 });
             }
-            const out = await backend.transcript(input.target, input.limit);
+            const out = await backend.transcript(input.target, input.limit, input.session);
             if (input.after !== undefined) {
                 const delta = (0, _core_transcript_js__rspack_import_6.N3)(out.transcript, {
                     after: input.after,
@@ -44036,6 +44055,22 @@ var __webpack_modules__ = {
                                 "required": false
                             },
                             {
+                                "description": "Read this backend session instead of the default",
+                                "key": "session",
+                                "kind": "string",
+                                "option": "session",
+                                "repeated": false,
+                                "required": false
+                            },
+                            {
+                                "description": "List available backend session ids for this bot",
+                                "key": "sessions",
+                                "kind": "boolean",
+                                "option": "sessions",
+                                "repeated": false,
+                                "required": false
+                            },
+                            {
                                 "key": "target",
                                 "kind": "string",
                                 "option": "target",
@@ -44595,6 +44630,59 @@ var __webpack_modules__ = {
             hd: ()=>inspectGrokBotGatewaySession
         });
     },
+    "./src/core/backend-rpc.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {
+        var node_crypto__rspack_import_0 = __webpack_require__("node:crypto");
+        var _headers_js__rspack_import_1 = __webpack_require__("./src/core/headers.js");
+        var _url_policy_js__rspack_import_2 = __webpack_require__("./src/core/url-policy.js");
+        function backendPost(method, { accessToken, teamId }, body, signal, contentType = "application/json") {
+            const base = (0, _url_policy_js__rspack_import_2.Re)(process.env.CURSOR_API_BASE_URL || "https://api2.cursor.sh", {
+                kind: "backend"
+            });
+            return fetch(`${base}/aiserver.v1.GrokBotService/${method}`, {
+                method: "POST",
+                redirect: "error",
+                signal,
+                body,
+                headers: {
+                    ...(0, _headers_js__rspack_import_1._6)(accessToken),
+                    "content-type": contentType,
+                    "x-cursor-client-os": process.platform,
+                    "x-cursor-client-source": "sand-desktop",
+                    "x-ghost-mode": "true",
+                    "x-request-id": (0, node_crypto__rspack_import_0.randomUUID)(),
+                    ...teamId === undefined ? {} : {
+                        "x-cursor-team-id": teamId
+                    }
+                }
+            });
+        }
+        function transcriptPage(response) {
+            const rows = response.entries ?? [];
+            const entries = rows.map((row)=>{
+                if (!row.body) throw new Error("Backend transcript entry body unavailable; cannot return a complete page");
+                let entry;
+                try {
+                    entry = JSON.parse(Buffer.from(row.body, "base64").toString("utf8"));
+                } catch  {}
+                const id = entry?.id || row.entryId;
+                if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof id !== "string" || !id) {
+                    throw new Error("Backend transcript contains an invalid entry body");
+                }
+                return {
+                    ...entry,
+                    id,
+                    seq: Number(row.seq)
+                };
+            });
+            return {
+                entries: entries.sort((a, b)=>a.seq - b.seq)
+            };
+        }
+        __webpack_require__.d(__webpack_exports__, {
+            B: ()=>backendPost,
+            S: ()=>transcriptPage
+        });
+    },
     "./src/core/backend-send.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {
         var node_crypto__rspack_import_0 = __webpack_require__("node:crypto");
         const machineId = (0, node_crypto__rspack_import_0.randomUUID)();
@@ -44620,13 +44708,15 @@ var __webpack_modules__ = {
                 ...varint(field << 3),
                 ...varint(value)
             ];
-        function encodeSendRequest({ agentId, prompt, clientNonce, sentAtMs = Date.now() }) {
+        function encodeSendRequest({ agentId, prompt, clientNonce, replyToId, sessionId, sentAtMs = Date.now() }) {
             return Uint8Array.from([
                 ...str(1, agentId),
                 ...str(2, clientNonce),
                 ...str(3, prompt),
                 ...num(4, sentAtMs),
+                ...replyToId ? str(6, replyToId) : [],
                 ...num(13, 1),
+                ...sessionId ? str(15, sessionId) : [],
                 ...str(16, machineId),
                 ...str(20, "en")
             ]);
@@ -47398,7 +47488,8 @@ var __webpack_modules__ = {
                     addGroupMember: (group, bot)=>_gateway_js__rspack_import_1.zr(session, group, bot),
                     removeGroupMember: (group, bot)=>_gateway_js__rspack_import_1.A0(session, group, bot),
                     send: (ref, prompt, extra)=>_gateway_js__rspack_import_1.LV(session, ref, prompt, extra),
-                    transcript: (ref, limit)=>_gateway_js__rspack_import_1.bA(session, ref, limit),
+                    sessions: (ref)=>_gateway_js__rspack_import_1.Xo(session, ref),
+                    transcript: (ref, limit, sessionId = undefined)=>_gateway_js__rspack_import_1.bA(session, ref, limit, sessionId),
                     thread: (ref, rootId)=>_gateway_js__rspack_import_1.fG(session, ref, rootId),
                     skills: ()=>_gateway_js__rspack_import_1.bG(session),
                     addSkill: (markdown)=>_gateway_js__rspack_import_1.L5(session, markdown),
@@ -47420,6 +47511,9 @@ var __webpack_modules__ = {
                 removeGroupMember: async (group, bot)=>_store_js__rspack_import_0.A0(root, group, bot),
                 send: async ()=>{
                     throw new _store_js__rspack_import_0.AD("send requires the live gateway");
+                },
+                sessions: async ()=>{
+                    throw new _store_js__rspack_import_0.AD("sessions requires the live backend");
                 },
                 transcript: async ()=>{
                     throw new _store_js__rspack_import_0.AD("thread requires the live gateway");
@@ -48072,12 +48166,13 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
     },
     "./src/core/gateway.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {
         var node_crypto__rspack_import_0 = __webpack_require__("node:crypto");
-        var _headers_js__rspack_import_1 = __webpack_require__("./src/core/headers.js");
-        var _app_session_js__rspack_import_2 = __webpack_require__("./src/core/app-session.js");
-        var _backend_send_js__rspack_import_3 = __webpack_require__("./src/core/backend-send.js");
-        var _store_js__rspack_import_4 = __webpack_require__("./src/core/store.js");
-        var _url_policy_js__rspack_import_5 = __webpack_require__("./src/core/url-policy.js");
-        var _grok_approvals_js__rspack_import_6 = __webpack_require__("./src/core/grok-approvals.js");
+        var _backend_rpc_js__rspack_import_1 = __webpack_require__("./src/core/backend-rpc.js");
+        var _headers_js__rspack_import_2 = __webpack_require__("./src/core/headers.js");
+        var _app_session_js__rspack_import_3 = __webpack_require__("./src/core/app-session.js");
+        var _backend_send_js__rspack_import_4 = __webpack_require__("./src/core/backend-send.js");
+        var _store_js__rspack_import_5 = __webpack_require__("./src/core/store.js");
+        var _url_policy_js__rspack_import_6 = __webpack_require__("./src/core/url-policy.js");
+        var _grok_approvals_js__rspack_import_7 = __webpack_require__("./src/core/grok-approvals.js");
         class GatewayError extends Error {
             constructor(message, { status, method } = {}){
                 super(message);
@@ -48110,9 +48205,6 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 timeout
             ]) : timeout;
         }
-        function backendBase() {
-            return (process.env.CURSOR_API_BASE_URL || "https://api2.cursor.sh").replace(/\/$/, "");
-        }
         function accessTokenFromEnv() {
             return (process.env.CURSOR_ACCESS_TOKEN || "").trim();
         }
@@ -48124,11 +48216,11 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const url = (process.env.GROK_BOT_GATEWAY_URL || "").trim();
             if (url && token) {
                 return {
-                    gatewayUrl: (0, _url_policy_js__rspack_import_5.Re)(url.replace(/\/$/, ""), {
+                    gatewayUrl: (0, _url_policy_js__rspack_import_6.Re)(url.replace(/\/$/, ""), {
                         kind: "gateway"
                     }),
                     gatewayToken: token,
-                    gatewayHeaders: (0, _headers_js__rspack_import_1.gx)()
+                    gatewayHeaders: (0, _headers_js__rspack_import_2.gx)()
                 };
             }
             return null;
@@ -48136,22 +48228,22 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         function sessionFromApp(options) {
             let loaded;
             try {
-                loaded = (0, _app_session_js__rspack_import_2.Z2)(options);
+                loaded = (0, _app_session_js__rspack_import_3.Z2)(options);
             } catch (error) {
                 if (accessTokenFromEnv()) return null;
                 throw error instanceof Error ? new GatewayError(error.message) : error;
             }
             if (!loaded) return null;
             return {
-                gatewayUrl: (0, _url_policy_js__rspack_import_5.Re)(loaded.gatewayUrl, {
+                gatewayUrl: (0, _url_policy_js__rspack_import_6.Re)(loaded.gatewayUrl, {
                     kind: "gateway"
                 }),
                 gatewayToken: loaded.gatewayToken,
-                gatewayHeaders: (0, _headers_js__rspack_import_1.bQ)((0, _headers_js__rspack_import_1.dk)(loaded.headers), (0, _headers_js__rspack_import_1.gx)())
+                gatewayHeaders: (0, _headers_js__rspack_import_2.bQ)((0, _headers_js__rspack_import_2.dk)(loaded.headers), (0, _headers_js__rspack_import_2.gx)())
             };
         }
         function hasGatewayAuth() {
-            return Boolean(gatewayOverride() || accessTokenFromEnv() || (0, _app_session_js__rspack_import_2.ZN)() || (0, _app_session_js__rspack_import_2._T)());
+            return Boolean(gatewayOverride() || accessTokenFromEnv() || (0, _app_session_js__rspack_import_3.ZN)() || (0, _app_session_js__rspack_import_3._T)());
         }
         async function readTextCapped(res, maxBytes) {
             if (!res.body || typeof res.body.getReader !== "function") {
@@ -48196,25 +48288,11 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return undefined;
         }
-        async function ensureSandbox(accessToken, { signal, teamId } = {}) {
+        async function backendJson(method, credentials, request, signal, deadline = gatewayDeadline(signal)) {
             assertGatewayActive(signal);
-            const url = (0, _url_policy_js__rspack_import_5.Re)(backendBase(), {
-                kind: "backend"
-            }) + "/aiserver.v1.GrokBotService/EnsureSandBox";
             let res, body;
             try {
-                res = await fetch(url, {
-                    method: "POST",
-                    redirect: "error",
-                    signal: gatewayDeadline(signal),
-                    headers: {
-                        ...(0, _headers_js__rspack_import_1._6)(accessToken),
-                        ...teamId === undefined ? {} : {
-                            "x-cursor-team-id": teamId
-                        }
-                    },
-                    body: "{}"
-                });
+                res = await (0, _backend_rpc_js__rspack_import_1.B)(method, credentials, JSON.stringify(request), deadline);
                 body = await readJson(res);
             } catch (error) {
                 assertGatewayActive(signal);
@@ -48223,69 +48301,83 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             assertGatewayActive(signal);
             if (!res.ok) {
                 const detail = body.message || body.error || body.raw || res.statusText;
-                throw new GatewayError("EnsureSandBox failed: " + res.status + " " + (0, _url_policy_js__rspack_import_5.fp)(detail), {
+                throw new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_6.fp)(String(detail).slice(0, 300)), {
                     status: res.status,
-                    method: "EnsureSandBox"
+                    method
                 });
             }
+            if (body.raw !== undefined) throw new GatewayError(method + " returned invalid JSON");
+            return body;
+        }
+        const asleep = (state)=>state === 2 || state === "SAND_BOX_RUN_STATE_HIBERNATED";
+        function parkedError() {
+            return new GatewayError("Grok Bot box is parked; use backend route", {
+                status: 409,
+                method: "EnsureSandBox"
+            });
+        }
+        async function ensureSandbox(accessToken, { signal, teamId } = {}) {
+            const credentials = {
+                accessToken,
+                teamId
+            };
+            const { state } = await backendJson("GetSandBoxRunState", credentials, {}, signal);
+            const parked = asleep(state);
+            const timeout = parked ? AbortSignal.timeout(2500) : gatewayDeadline(signal);
+            const deadline = parked && signal ? AbortSignal.any([
+                signal,
+                timeout
+            ]) : timeout;
+            let body;
+            try {
+                body = await backendJson("EnsureSandBox", credentials, parked ? {
+                    supportsAsleepBox: true,
+                    wake: false
+                } : {}, signal, deadline);
+            } catch (error) {
+                assertGatewayActive(signal);
+                if (parked && (timeout.aborted || error.status === 503)) throw parkedError();
+                throw error;
+            }
+            if (asleep(body.runState)) throw parkedError();
             const gatewayUrl = pick(body, "gatewayUrl", "gateway_url");
             const gatewayToken = pick(body, "gatewayToken", "gateway_token");
             if (!gatewayUrl || !gatewayToken) {
                 throw new GatewayError("EnsureSandBox returned no gatewayUrl/gatewayToken. Auth may be a dashboard API key (those do not work).");
             }
             return {
-                gatewayUrl: (0, _url_policy_js__rspack_import_5.Re)(String(gatewayUrl).replace(/\/$/, ""), {
+                gatewayUrl: (0, _url_policy_js__rspack_import_6.Re)(String(gatewayUrl).replace(/\/$/, ""), {
                     kind: "gateway"
                 }),
                 gatewayToken: String(gatewayToken),
-                gatewayHeaders: (0, _headers_js__rspack_import_1.bQ)((0, _headers_js__rspack_import_1.Ew)(body), (0, _headers_js__rspack_import_1.gx)())
+                gatewayHeaders: (0, _headers_js__rspack_import_2.bQ)((0, _headers_js__rspack_import_2.Ew)(body), (0, _headers_js__rspack_import_2.gx)())
             };
         }
         async function connectGateway({ signal, appSessionOptions } = {}) {
             assertGatewayActive(signal);
             const override = gatewayOverride();
             if (override) return override;
-            const fromApp = sessionFromApp(appSessionOptions);
-            if (fromApp) {
-                let accountKey = null;
-                try {
-                    accountKey = (0, _app_session_js__rspack_import_2.B3)(appSessionOptions);
-                } catch  {}
-                if (accountKey) reconnectStates.set(fromApp, {
-                    accountKey,
-                    appSessionOptions,
-                    generation: 0,
-                    pending: null
-                });
-                return fromApp;
-            }
             const token = accessTokenFromEnv();
-            if (!token) {
-                const credentials = (0, _app_session_js__rspack_import_2.gF)(appSessionOptions);
-                if (credentials) {
-                    const session = await ensureSandbox(credentials.accessToken, {
-                        signal,
-                        teamId: credentials.teamId
-                    });
-                    if ((0, _app_session_js__rspack_import_2.B3)(appSessionOptions) !== credentials.accountKey) {
-                        throw new GatewayError("Grok Bot active account changed during reconnect; refreshed route discarded.");
-                    }
-                    assertGatewayActive(signal);
-                    reconnectStates.set(session, {
-                        accountKey: credentials.accountKey,
-                        appSessionOptions,
-                        generation: 0,
-                        pending: null
-                    });
-                    return session;
+            const descriptor = (0, _app_session_js__rspack_import_3.ZN)(appSessionOptions);
+            let accountKey;
+            if (!token || descriptor) {
+                try {
+                    accountKey = (0, _app_session_js__rspack_import_3.B3)(appSessionOptions);
+                } catch (error) {
+                    if (!descriptor) throw error;
                 }
-                throw new GatewayError("Set CURSOR_ACCESS_TOKEN, or GROK_BOT_GATEWAY_URL + GROK_BOT_GATEWAY_TOKEN. Do not use a Cursor dashboard API key.");
             }
-            const session = await ensureSandbox(token, {
-                signal
-            });
+            if (!accountKey && descriptor) {
+                const cached = sessionFromApp(appSessionOptions);
+                if (cached) return cached;
+            }
+            if (!accountKey && !token) throw new GatewayError("Set CURSOR_ACCESS_TOKEN, or GROK_BOT_GATEWAY_URL + GROK_BOT_GATEWAY_TOKEN. Do not use a Cursor dashboard API key.");
+            const session = {};
             reconnectStates.set(session, {
-                accessToken: token,
+                accountKey,
+                appSessionOptions,
+                accessToken: accountKey ? undefined : token,
+                descriptor,
                 generation: 0,
                 pending: null
             });
@@ -48296,20 +48388,13 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             if (state.generation !== failedGeneration) return;
             if (!state.pending) {
                 const refresh = async ()=>{
-                    const credentials = state.accountKey ? (0, _app_session_js__rspack_import_2.gF)({
-                        ...state.appSessionOptions,
-                        expectedAccountKey: state.accountKey
-                    }) : {
-                        accessToken: state.accessToken
-                    };
-                    if (!credentials?.accessToken) {
-                        throw new GatewayError("No matching credentials available to reconnect the hibernated gateway.");
-                    }
-                    const fresh = await ensureSandbox(credentials.accessToken, {
+                    const credentials = backendCredentials(session);
+                    const cached = state.accountKey && state.descriptor && !session.gatewayUrl ? sessionFromApp(state.appSessionOptions) : null;
+                    const fresh = cached ?? await ensureSandbox(credentials.accessToken, {
                         signal,
                         teamId: credentials.teamId
                     });
-                    if (state.accountKey && (0, _app_session_js__rspack_import_2.B3)(state.appSessionOptions) !== state.accountKey) {
+                    if (state.accountKey && (0, _app_session_js__rspack_import_3.B3)(state.appSessionOptions) !== state.accountKey) {
                         throw new GatewayError("Grok Bot active account changed during reconnect; refreshed route discarded.");
                     }
                     assertGatewayActive(signal);
@@ -48325,7 +48410,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         }
         async function gatewayCall(session, method, body = {}, { signal, reconnected = false } = {}) {
             assertGatewayActive(signal);
-            const base = (0, _url_policy_js__rspack_import_5.Re)(session.gatewayUrl, {
+            const state = reconnectStates.get(session);
+            if (!session.gatewayUrl && state) await refreshGateway(session, state, state.generation, signal);
+            const base = (0, _url_policy_js__rspack_import_6.Re)(session.gatewayUrl, {
                 kind: "gateway"
             });
             const url = base + "/api/" + method;
@@ -48336,7 +48423,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 method: "POST",
                 redirect: "error",
                 signal: gatewayDeadline(prompt ? undefined : signal),
-                headers: (0, _headers_js__rspack_import_1.A1)(session),
+                headers: (0, _headers_js__rspack_import_2.A1)(session),
                 body: JSON.stringify(body)
             };
             assertGatewayActive(signal);
@@ -48358,7 +48445,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                     });
                 }
                 const detail = data.message || data.error || data.raw || res.statusText;
-                throw new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_5.fp)(String(detail).slice(0, 300)), {
+                throw new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_6.fp)(String(detail).slice(0, 300)), {
                     status: res.status,
                     method
                 });
@@ -48408,6 +48495,20 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             return asRecord(data.agent || data);
         }
         async function listAgents(session, { signal } = {}) {
+            const credentials = backendCredentials(session);
+            if (credentials) {
+                const data = await backendJson("ListGrokBotAgents", credentials, {}, signal);
+                return unwrapList(data).map((agent)=>{
+                    const room = agent.kind === 2 || agent.kind === "GROK_BOT_AGENT_KIND_ROOM";
+                    const record = asRecord({
+                        ...agent,
+                        id: agent.agentId || agent.id,
+                        isGroup: room || undefined
+                    });
+                    if (agent.viewerIsOwner === false && agent.viewerSessionId) record.viewerSessionId = agent.viewerSessionId;
+                    return record;
+                }).filter((record)=>record.id);
+            }
             const data = await gatewayCall(session, "listAgents", {}, {
                 signal
             });
@@ -48432,8 +48533,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 name: input.name,
                 description: input.description || "",
                 title: input.title || "",
-                avatarShape: assertAvatar("shape", input.avatarShape, _store_js__rspack_import_4.Jb),
-                avatarColor: assertAvatar("color", input.avatarColor, _store_js__rspack_import_4.T7),
+                avatarShape: assertAvatar("shape", input.avatarShape, _store_js__rspack_import_5.Jb),
+                avatarColor: assertAvatar("color", input.avatarColor, _store_js__rspack_import_5.T7),
                 origin: "user"
             });
             return unwrapOne(data);
@@ -48448,8 +48549,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 description: patch.description !== undefined ? String(patch.description) : rec.description
             };
             if (patch.title !== undefined) profile.title = String(patch.title);
-            if (patch.avatarShape !== undefined) profile.avatarShape = assertAvatar("shape", patch.avatarShape, _store_js__rspack_import_4.Jb);
-            if (patch.avatarColor !== undefined) profile.avatarColor = assertAvatar("color", patch.avatarColor, _store_js__rspack_import_4.T7);
+            if (patch.avatarShape !== undefined) profile.avatarShape = assertAvatar("shape", patch.avatarShape, _store_js__rspack_import_5.Jb);
+            if (patch.avatarColor !== undefined) profile.avatarColor = assertAvatar("color", patch.avatarColor, _store_js__rspack_import_5.T7);
             await gatewayCall(session, "updateAgent", {
                 id: rec.id,
                 profile
@@ -48506,10 +48607,13 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             if (!bot) throw new GatewayError("Skills need at least one bot. Run gbot bots create first.");
             return bot.id;
         }
-        async function listSkills(session) {
+        async function agentSkills(session, id, options) {
             return asSkills(await gatewayCall(session, "getAgentWorkflows", {
-                id: await anyBotId(session)
-            }));
+                id
+            }, options));
+        }
+        async function listSkills(session) {
+            return agentSkills(session, await anyBotId(session));
         }
         async function addSkill(session, markdown) {
             const text = String(markdown);
@@ -48539,9 +48643,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         }
         async function removeSkill(session, skillRef) {
             const id = await anyBotId(session);
-            const skills = asSkills(await gatewayCall(session, "getAgentWorkflows", {
-                id
-            }));
+            const skills = await agentSkills(session, id);
             const needle = String(skillRef).trim().toLowerCase();
             const matches = skills.filter((s)=>s.id.toLowerCase() === needle || s.name.toLowerCase() === needle);
             if (matches.length === 0) throw new GatewayError(`No skill "${skillRef}".`);
@@ -48627,49 +48729,34 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const next = group.memberIds.filter((id)=>id !== member.id);
             return setGroupMembers(session, group.id, next);
         }
-        async function backendSendPrompt(session, body, signal) {
+        function backendCredentials(session) {
             const state = reconnectStates.get(session);
             if (!state) return null;
-            const credentials = state.accountKey ? (0, _app_session_js__rspack_import_2.gF)({
+            const credentials = state.accountKey ? (0, _app_session_js__rspack_import_3.gF)({
                 ...state.appSessionOptions,
                 expectedAccountKey: state.accountKey
             }) : {
                 accessToken: state.accessToken
             };
-            if (!credentials?.accessToken) return null;
+            if (!credentials?.accessToken) throw new GatewayError("No matching credentials available for the Grok Bot backend.");
+            return credentials;
+        }
+        async function backendSendPrompt(session, body, signal, sessionId) {
+            const credentials = backendCredentials(session);
+            if (!credentials) return null;
             const method = "SendGrokBotUserMessage";
-            const url = (0, _url_policy_js__rspack_import_5.Re)(backendBase(), {
-                kind: "backend"
-            }) + "/aiserver.v1.GrokBotService/" + method;
-            const res = await fetch(url, {
-                method: "POST",
-                redirect: "error",
-                signal: gatewayDeadline(signal),
-                headers: {
-                    ...(0, _headers_js__rspack_import_1._6)(credentials.accessToken),
-                    "content-type": "application/proto",
-                    "x-cursor-client-os": process.platform,
-                    "x-cursor-client-source": "sand-desktop",
-                    "x-ghost-mode": "true",
-                    "x-request-id": (0, node_crypto__rspack_import_0.randomUUID)(),
-                    ...credentials.teamId === undefined ? {} : {
-                        "x-cursor-team-id": credentials.teamId
-                    }
-                },
-                body: (0, _backend_send_js__rspack_import_3.Kn)({
-                    agentId: body.agentId,
-                    prompt: body.prompt,
-                    clientNonce: body.clientNonce
-                })
-            });
+            const res = await (0, _backend_rpc_js__rspack_import_1.B)(method, credentials, (0, _backend_send_js__rspack_import_4.Kn)({
+                ...body,
+                sessionId
+            }), gatewayDeadline(signal), "application/proto");
             const buf = new Uint8Array(await res.arrayBuffer());
             if (!res.ok) {
-                throw new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_5.fp)(new TextDecoder().decode(buf).slice(0, 300)), {
+                throw new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_6.fp)(new TextDecoder().decode(buf).slice(0, 300)), {
                     status: res.status,
                     method
                 });
             }
-            const refusal = (0, _backend_send_js__rspack_import_3.se)(buf);
+            const refusal = (0, _backend_send_js__rspack_import_4.se)(buf);
             if (refusal != null) throw new GatewayError(method + " refused: " + refusal, {
                 status: 403,
                 method
@@ -48691,7 +48778,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             if (extra.replyToId) body.replyToId = extra.replyToId;
             let data;
             try {
-                data = await backendSendPrompt(session, body, extra.signal) ?? await gatewayCall(session, "sendPrompt", body, {
+                data = await backendSendPrompt(session, body, extra.signal, rec.viewerSessionId) ?? await gatewayCall(session, "sendPrompt", body, {
                     signal: extra.signal
                 });
             } catch (err) {
@@ -48708,7 +48795,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             let messageId = data && typeof data === "object" && typeof data.messageId === "string" ? data.messageId : null;
             if (!messageId && data && typeof data === "object" && data.accepted === true) {
-                messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+                messageId = await transcriptEntryIdForNonce(session, rec, body.clientNonce, extra.signal);
             }
             return {
                 target: rec,
@@ -48719,12 +48806,9 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 } : {}
             };
         }
-        async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal) {
+        async function transcriptEntryIdForNonce(session, rec, clientNonce, signal) {
             try {
-                const data = await gatewayCall(session, "getAgentTranscriptTail", {
-                    id: agentId,
-                    limit: 20
-                }, {
+                const data = await readTail(session, rec, 20, {
                     signal
                 });
                 const entries = data && Array.isArray(data.entries) ? data.entries : [];
@@ -48734,12 +48818,42 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 return null;
             }
         }
-        async function getTranscriptTail(session, ref, limit = 40) {
+        async function listAgentSessions(session, ref) {
+            const rec = await resolveRef(session, ref);
+            const credentials = backendCredentials(session);
+            if (!credentials) throw new GatewayError("Listing sessions requires Cursor backend credentials");
+            const data = await backendJson("ListGrokBotAgentSessions", credentials, {
+                agentId: rec.id
+            });
+            return {
+                target: rec,
+                sessions: data.sessions ?? []
+            };
+        }
+        async function readTail(session, rec, limit, { signal, sessionId = rec.viewerSessionId } = {}) {
+            const credentials = backendCredentials(session);
+            if (!credentials) {
+                if (sessionId) throw new GatewayError("Reading a named session requires Cursor backend credentials");
+                return gatewayCall(session, "getAgentTranscriptTail", {
+                    id: rec.id,
+                    limit
+                }, {
+                    signal
+                });
+            }
+            return (0, _backend_rpc_js__rspack_import_1.S)(await backendJson("ListGrokBotTranscriptEntries", credentials, {
+                agentId: rec.id,
+                limit,
+                ...sessionId ? {
+                    sessionId
+                } : {}
+            }, signal));
+        }
+        async function getTranscriptTail(session, ref, limit = 40, sessionId) {
             const rec = await resolveRef(session, ref);
             const bounded = Math.min(Math.max(Math.trunc(limit) || 40, 1), 200);
-            const data = await gatewayCall(session, "getAgentTranscriptTail", {
-                id: rec.id,
-                limit: bounded
+            const data = await readTail(session, rec, bounded, {
+                sessionId
             });
             return {
                 target: rec,
@@ -48748,6 +48862,24 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         }
         async function getThread(session, ref, rootId) {
             const rec = await resolveRef(session, ref);
+            if (reconnectStates.has(session)) {
+                const page = await readTail(session, rec, 200);
+                if (!page.entries.some((e)=>e.id === rootId)) throw new GatewayError("Thread root not found in the latest 200 transcript entries");
+                const ids = new Set([
+                    rootId
+                ]);
+                const entries = page.entries.filter((e)=>{
+                    if (e.id !== rootId && !ids.has(e.replyTo)) return false;
+                    ids.add(e.id);
+                    return true;
+                });
+                return {
+                    target: rec,
+                    thread: {
+                        entries
+                    }
+                };
+            }
             const data = await gatewayCall(session, "getAgentThread", {
                 id: rec.id,
                 rootId
@@ -48765,12 +48897,12 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                     id: target.id,
                     name: target.name
                 },
-                approvals: transcript.entries.map(_grok_approvals_js__rspack_import_6.Ny).filter(Boolean),
+                approvals: transcript.entries.map(_grok_approvals_js__rspack_import_7.Ny).filter(Boolean),
                 coverage: "Latest 200 transcript entries only; older requests require the owning Grok UI."
             };
         }
         async function respondGrokApproval(session, ref, input) {
-            const { entryId, requestId, decision } = _grok_approvals_js__rspack_import_6.T5.parse({
+            const { entryId, requestId, decision } = _grok_approvals_js__rspack_import_7.T5.parse({
                 ...input,
                 target: ref
             });
@@ -48804,6 +48936,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             Sn: ()=>createAgent,
             Td: ()=>setGroupMembers,
             Vq: ()=>connectGateway,
+            Xo: ()=>listAgentSessions,
             bA: ()=>getTranscriptTail,
             bG: ()=>listSkills,
             fG: ()=>getThread,

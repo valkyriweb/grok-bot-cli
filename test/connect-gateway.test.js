@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { grokBotGatewayDescriptorPath } from "../src/core/app-session.js";
-import { connectGateway, hasGatewayAuth } from "../src/core/gateway.js";
+import { connectGateway, hasGatewayAuth, listAgents } from "../src/core/gateway.js";
 
 async function withEnv(values, fn) {
   const prev = {};
@@ -47,7 +47,7 @@ function writeBrokenAppSession() {
   return { home, env };
 }
 
-test("unusable app session falls through to CURSOR_ACCESS_TOKEN EnsureSandBox", async (t) => {
+test("unusable app session falls through to lazy CURSOR_ACCESS_TOKEN backend route", async (t) => {
   if (!["darwin", "linux", "win32"].includes(process.platform)) {
     t.skip("app session platforms only");
     return;
@@ -82,10 +82,10 @@ test("unusable app session falls through to CURSOR_ACCESS_TOKEN EnsureSandBox", 
     },
     async () => {
       const session = await connectGateway();
-      assert.equal(session.gatewayUrl, "http://127.0.0.1:1341");
-      assert.equal(session.gatewayToken, "from-ensure");
+      assert.equal(calls.length, 0);
+      await listAgents(session);
       assert.equal(calls.length, 1);
-      assert.match(calls[0].url, /EnsureSandBox/);
+      assert.match(calls[0].url, /ListGrokBotAgents$/);
     },
   );
 });
@@ -166,7 +166,7 @@ test("missing descriptor connects through active desktop credentials", async t =
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls++;
-    assert.equal(String(url), "http://127.0.0.1:1340/aiserver.v1.GrokBotService/EnsureSandBox");
+    assert.equal(String(url), "http://127.0.0.1:1340/aiserver.v1.GrokBotService/ListGrokBotAgents");
     assert.equal(options.headers.authorization, "Bearer selected-token");
     assert.equal(options.headers["x-cursor-team-id"], "42");
     assert.equal(options.redirect, "error");
@@ -177,7 +177,8 @@ test("missing descriptor connects through active desktop credentials", async t =
     GROK_BOT_GATEWAY_URL: null, GROK_BOT_GATEWAY_TOKEN: null }, async () => {
     assert.equal(hasGatewayAuth(), true);
     const session = await connectGateway();
-    assert.equal(session.gatewayToken, "fresh-route");
+    assert.equal(calls, 0);
+    await listAgents(session);
     assert.equal(calls, 1);
   });
 });

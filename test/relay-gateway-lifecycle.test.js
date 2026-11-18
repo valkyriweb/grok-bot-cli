@@ -47,13 +47,8 @@ async function fixture(t, kind, phase) {
     }
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     let response;
-    if (req.url.endsWith("/EnsureSandBox")) {
+    if (req.url === "/api/listAgents" || req.url.endsWith("/ListGrokBotAgents")) {
       if (!held && phase === "auth" && sending()) await hold();
-      response = {
-        gatewayUrl: `http://127.0.0.1:${server.address().port}`,
-        gatewayToken: "fixture-gateway-token",
-      };
-    } else if (req.url === "/api/listAgents") {
       if (!held && phase === "resolve" && sending()) await hold();
       response = {
         agents: [
@@ -68,6 +63,10 @@ async function fixture(t, kind, phase) {
         phase === "written-unknown" && body.agentId === "target-a"
           ? {}
           : { messageId: `message-${prompts.length}` };
+    } else if (req.url.endsWith("/ListGrokBotTranscriptEntries")) {
+      response = { entries: prompts.filter(p => p.agentId === body.agentId).map((p, seq) => ({
+        seq, body: Buffer.from(JSON.stringify({ id: `entry-${p.clientNonce}`, clientNonce: p.clientNonce })).toString("base64"),
+      })) };
     } else if (req.url === "/api/getAgentTranscriptTail") {
       response = {
         entries: prompts
