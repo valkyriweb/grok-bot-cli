@@ -28280,6 +28280,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
         }
         const GATEWAY_TIMEOUT_MS = 30000;
+        const ENSURE_SANDBOX_TIMEOUT_MS = 50000;
         const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
         const SKILL_LIBRARY_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
         const SKILL_LIBRARY_METHODS = new Set([
@@ -28302,8 +28303,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 throw error;
             }
         }
-        function gatewayDeadline(signal) {
-            const timeout = AbortSignal.timeout(GATEWAY_TIMEOUT_MS);
+        function gatewayDeadline(signal, timeoutMs = GATEWAY_TIMEOUT_MS) {
+            const timeout = AbortSignal.timeout(timeoutMs);
             return signal ? AbortSignal.any([
                 signal,
                 timeout
@@ -28405,7 +28406,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 res = await fetch(url, {
                     method: "POST",
                     redirect: "error",
-                    signal: gatewayDeadline(signal),
+                    signal: gatewayDeadline(signal, ENSURE_SANDBOX_TIMEOUT_MS),
                     headers: {
                         ...(0, _headers_js__rspack_import_1._6)(accessToken),
                         ...teamId === undefined ? {} : {
