@@ -18,6 +18,10 @@ class GatewayError extends Error {
 // ponytail: fixed 30 s deadline and buffered byte cap; upgrade path is per-method budgets plus streaming reads.
 const GATEWAY_TIMEOUT_MS = 30000;
 export const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+// Skill-library replies carry every skill's full body (up to 100k characters each), so a
+// few hundred skills pass 2 MB. Only these methods get the larger cap.
+export const SKILL_LIBRARY_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const SKILL_LIBRARY_METHODS = new Set(["getAgentWorkflows", "importAgentWorkflowText", "deleteAgentWorkflow"]);
 const READ_ONLY_METHODS = new Set(["listAgents", "getAgentWorkflows", "getAgentTranscriptTail", "getAgentThread"]);
 const reconnectStates = new WeakMap();
 
@@ -109,8 +113,8 @@ async function readTextCapped(res, maxBytes) {
   return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer ?? c, c.byteOffset ?? 0, c.byteLength ?? c.length))).toString("utf8");
 }
 
-async function readJson(res) {
-  const text = await readTextCapped(res, GATEWAY_MAX_RESPONSE_BYTES);
+async function readJson(res, maxBytes = GATEWAY_MAX_RESPONSE_BYTES) {
+  const text = await readTextCapped(res, maxBytes);
   if (!text) return {};
   try {
     return JSON.parse(text);
@@ -233,7 +237,7 @@ async function gatewayCall(session, method, body = {}, { signal, reconnected = f
   let res, data;
   try {
     res = await fetch(url, options);
-    data = await readJson(res);
+    data = await readJson(res, SKILL_LIBRARY_METHODS.has(method) ? SKILL_LIBRARY_MAX_RESPONSE_BYTES : GATEWAY_MAX_RESPONSE_BYTES);
   } catch (error) {
     if (!prompt) assertGatewayActive(signal);
     throw error;

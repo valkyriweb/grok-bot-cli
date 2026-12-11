@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addSkill, listSkills, removeSkill } from "../src/core/gateway.js";
+import { GATEWAY_MAX_RESPONSE_BYTES, SKILL_LIBRARY_MAX_RESPONSE_BYTES, addSkill, listSkills, removeSkill } from "../src/core/gateway.js";
 
 const session = { gatewayUrl: "http://127.0.0.1:1340", gatewayToken: "test-token" };
 const group = { id: "group-1", name: "Launch", isGroup: true, memberIds: ["bot-1"] };
@@ -70,7 +70,7 @@ for (const [label, markdown, error] of [
 }
 
 test("add says the import may have landed when the echoed list exceeds the response cap", async (t) => {
-  mockGateway(t, { importReply: () => new Response("[" + "\"x\",".repeat(600000) + "\"x\"]", { status: 200 }) });
+  mockGateway(t, { importReply: () => new Response("x".repeat(SKILL_LIBRARY_MAX_RESPONSE_BYTES + 8), { status: 200 }) });
   await assert.rejects(addSkill(session, "# Skill\nbody"), { name: "GatewayError", message: /may still have landed. Run gbot skills list/ });
 });
 
@@ -97,4 +97,23 @@ test("remove refuses an ambiguous name", async (t) => {
   const calls = mockGateway(t, { workflows: [librarySkill, { ...librarySkill, id: "wf-9" }] });
   await assert.rejects(removeSkill(session, librarySkill.name), { name: "GatewayError", message: /Ambiguous/ });
   assert.ok(calls.every((c) => c.method !== "deleteAgentWorkflow"));
+});
+
+test("list reads a skill library larger than the general response cap", async (t) => {
+  const body = "x".repeat(100000);
+  const count = Math.ceil(GATEWAY_MAX_RESPONSE_BYTES / body.length) + 5;
+  const workflows = Array.from({ length: count }, (_, i) => ({ id: "wf-" + i, name: "skill-" + i, description: "", source: "workflow", body }));
+  mockGateway(t, { workflows });
+  const skills = await listSkills(session);
+  assert.equal(skills.length, count);
+  assert.equal(skills.at(-1).name, "skill-" + (count - 1));
+});
+
+test("list still refuses a reply over the skill library cap", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const method = new URL(url).pathname.split("/").pop();
+    if (method === "listAgents") return new Response(JSON.stringify({ agents: [bot] }), { status: 200 });
+    return new Response("x".repeat(SKILL_LIBRARY_MAX_RESPONSE_BYTES + 8), { status: 200 });
+  });
+  await assert.rejects(listSkills(session), /too large/);
 });
