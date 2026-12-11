@@ -25327,6 +25327,12 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         }
         const GATEWAY_TIMEOUT_MS = 30000;
         const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+        const SKILL_LIBRARY_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+        const SKILL_LIBRARY_METHODS = new Set([
+            "getAgentWorkflows",
+            "importAgentWorkflowText",
+            "deleteAgentWorkflow"
+        ]);
         const READ_ONLY_METHODS = new Set([
             "listAgents",
             "getAgentWorkflows",
@@ -25417,8 +25423,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return Buffer.concat(chunks.map((c)=>Buffer.from(c.buffer ?? c, c.byteOffset ?? 0, c.byteLength ?? c.length))).toString("utf8");
         }
-        async function readJson(res) {
-            const text = await readTextCapped(res, GATEWAY_MAX_RESPONSE_BYTES);
+        async function readJson(res, maxBytes = GATEWAY_MAX_RESPONSE_BYTES) {
+            const text = await readTextCapped(res, maxBytes);
             if (!text) return {};
             try {
                 return JSON.parse(text);
@@ -25582,7 +25588,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             let res, data;
             try {
                 res = await fetch(url, options);
-                data = await readJson(res);
+                data = await readJson(res, SKILL_LIBRARY_METHODS.has(method) ? SKILL_LIBRARY_MAX_RESPONSE_BYTES : GATEWAY_MAX_RESPONSE_BYTES);
             } catch (error) {
                 if (!prompt) assertGatewayActive(signal);
                 throw error;
