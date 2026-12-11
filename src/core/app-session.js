@@ -57,6 +57,16 @@ function encryptedPayload(wrapped) {
   return encrypted;
 }
 
+// Grok Bot 1.10 drops a version 4 route after 7 days or once its authorization refresh time passes,
+// then reconnects through the signed-in account. Treat such a route as absent so gbot does the same.
+const V4_ROUTE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function staleV4Route(wrapped, now) {
+  if (wrapped.version !== 4) return false;
+  const [entry] = Object.values(wrapped.entries ?? {});
+  return typeof entry?.savedAtMs !== "number" || now - entry.savedAtMs > V4_ROUTE_MAX_AGE_MS;
+}
+
 function safeStorageKey(password, platform) {
   const iterations = platform === "linux" ? 1 : 1003;
   return crypto.pbkdf2Sync(password, "saltysalt", iterations, 16, "sha1");
@@ -302,6 +312,7 @@ export function loadGrokBotGatewaySession({
   appData,
   getKeychainPassword = readKeychainPassword,
   unprotectData = unprotectWithDpapi,
+  now = Date.now(),
 } = {}) {
   if (!SUPPORTED_PLATFORMS.has(platform)) return null;
 
@@ -311,8 +322,12 @@ export function loadGrokBotGatewaySession({
 
   const wrapped = JSON.parse(readFileSync(path, "utf8"));
   const encrypted = encryptedPayload(wrapped);
+  if (staleV4Route(wrapped, now)) return null;
   const clear = decryptAppSecret(encrypted, { platform, home, env: effectiveEnv, getKeychainPassword, unprotectData });
   const descriptor = JSON.parse(clear);
+  if (wrapped.version === 4 && typeof descriptor.authorizationRefreshAtMs === "number" && now >= descriptor.authorizationRefreshAtMs) {
+    return null;
+  }
   if (!descriptor.baseUrl || !descriptor.token) {
     throw new GrokBotGatewaySessionError(
       "INCOMPLETE_DESCRIPTOR",

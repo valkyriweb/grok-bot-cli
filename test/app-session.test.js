@@ -28,6 +28,14 @@ const WINDOWS_LOCAL_STATE = {
   os_crypt: { encrypted_key: Buffer.from("DPAPIdemo-dpapi-blob").toString("base64") },
 };
 
+const V4_SAVED_AT_MS = 1_791_320_229_049;
+
+function encryptDarwinSafeStorage(clear, password) {
+  const key = crypto.pbkdf2Sync(password, "saltysalt", 1003, 16, "sha1");
+  const cipher = crypto.createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 32));
+  return Buffer.concat([Buffer.from("v10"), cipher.update(clear, "utf8"), cipher.final()]).toString("base64");
+}
+
 function writeWrappedDescriptor(wrapped) {
   const home = mkdtempSync(join(tmpdir(), "gbot-home-"));
   const descriptorPath = join(
@@ -194,13 +202,14 @@ for (const version of [2, 3]) {
 test("loads a version 4 descriptor keyed by account scope", () => {
   const home = writeWrappedDescriptor({
     version: 4,
-    entries: { "account-scope": { encrypted: ENCRYPTED_DESCRIPTOR, savedAtMs: 1_791_320_229_049 } },
+    entries: { "account-scope": { encrypted: ENCRYPTED_DESCRIPTOR, savedAtMs: V4_SAVED_AT_MS } },
   });
 
   const session = loadGrokBotGatewaySession({
     platform: "darwin",
     home,
     getKeychainPassword: () => "demo-password",
+    now: V4_SAVED_AT_MS + 60_000,
   });
 
   assert.deepEqual(session, {
@@ -208,6 +217,41 @@ test("loads a version 4 descriptor keyed by account scope", () => {
     gatewayToken: "gateway-token",
     headers: { "x-anyrun-network-token": "route-token" },
   });
+});
+
+test("treats a version 4 route older than 7 days as absent without reading the Keychain", () => {
+  const home = writeWrappedDescriptor({
+    version: 4,
+    entries: { "account-scope": { encrypted: ENCRYPTED_DESCRIPTOR, savedAtMs: V4_SAVED_AT_MS } },
+  });
+
+  assert.equal(loadGrokBotGatewaySession({
+    platform: "darwin",
+    home,
+    getKeychainPassword: () => assert.fail("A stale route must not read the Keychain"),
+    now: V4_SAVED_AT_MS + 7 * 24 * 60 * 60 * 1000 + 1,
+  }), null);
+});
+
+test("treats a version 4 route past its authorization refresh time as absent", () => {
+  const encrypted = encryptDarwinSafeStorage(JSON.stringify({
+    baseUrl: "https://box.example",
+    token: "gateway-token",
+    authorizationRefreshAtMs: V4_SAVED_AT_MS + 1_000,
+  }), "demo-password");
+  const home = writeWrappedDescriptor({
+    version: 4,
+    entries: { "account-scope": { encrypted, savedAtMs: V4_SAVED_AT_MS } },
+  });
+  const load = (now) => loadGrokBotGatewaySession({
+    platform: "darwin",
+    home,
+    getKeychainPassword: () => "demo-password",
+    now,
+  });
+
+  assert.equal(load(V4_SAVED_AT_MS + 1_000), null);
+  assert.equal(load(V4_SAVED_AT_MS + 999)?.gatewayToken, "gateway-token");
 });
 
 test("rejects an unsupported gateway descriptor version", () => {
