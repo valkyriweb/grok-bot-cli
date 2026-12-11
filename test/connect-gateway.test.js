@@ -8,7 +8,13 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { grokBotGatewayDescriptorPath } from "../src/core/app-session.js";
-import { connectGateway, hasGatewayAuth } from "../src/core/gateway.js";
+import {
+  ENSURE_SANDBOX_TIMEOUT_MS,
+  GATEWAY_TIMEOUT_MS,
+  connectGateway,
+  hasGatewayAuth,
+  listAgents,
+} from "../src/core/gateway.js";
 
 async function withEnv(values, fn) {
   const prev = {};
@@ -179,5 +185,37 @@ test("missing descriptor connects through active desktop credentials", async t =
     const session = await connectGateway();
     assert.equal(session.gatewayToken, "fresh-route");
     assert.equal(calls, 1);
+  });
+});
+
+test("EnsureSandBox uses a longer deadline than regular gateway calls", async (t) => {
+  assert.ok(ENSURE_SANDBOX_TIMEOUT_MS > GATEWAY_TIMEOUT_MS);
+  const home = mkdtempSync(join(tmpdir(), "gbot-deadline-home-"));
+  const timeouts = [];
+  const originalTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    timeouts.push(ms);
+    return originalTimeout(ms);
+  });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).endsWith("/EnsureSandBox")) {
+      return Response.json({ gatewayUrl: "http://127.0.0.1:1341", gatewayToken: "fresh-route" });
+    }
+    return Response.json({ agents: [] });
+  });
+  await withEnv({
+    GROK_BOT_TEST: "1",
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    APPDATA: join(home, "AppData/Roaming"),
+    CURSOR_ACCESS_TOKEN: "cursor-access-token",
+    CURSOR_API_BASE_URL: "http://127.0.0.1:1340",
+    GROK_BOT_GATEWAY_URL: null,
+    GROK_BOT_GATEWAY_TOKEN: null,
+  }, async () => {
+    const session = await connectGateway();
+    await listAgents(session);
+    assert.deepEqual(timeouts, [ENSURE_SANDBOX_TIMEOUT_MS, GATEWAY_TIMEOUT_MS]);
   });
 });

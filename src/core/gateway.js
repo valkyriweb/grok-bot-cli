@@ -16,7 +16,11 @@ class GatewayError extends Error {
 }
 
 // ponytail: fixed 30 s deadline and buffered byte cap; upgrade path is per-method budgets plus streaming reads.
-const GATEWAY_TIMEOUT_MS = 30000;
+export const GATEWAY_TIMEOUT_MS = 30000;
+// EnsureSandBox may wake a hibernated sandbox pod on the backend, which can pass 30 s
+// while still returning 200. Keep it under the 60 s default route render budget so a
+// follow-up gateway call still fits.
+export const ENSURE_SANDBOX_TIMEOUT_MS = 50000;
 export const GATEWAY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 // Skill-library replies carry every skill's full body (up to 100k characters each), so a
 // few hundred skills pass 2 MB. Only these methods get the larger cap.
@@ -34,8 +38,8 @@ function assertGatewayActive(signal) {
   }
 }
 
-function gatewayDeadline(signal) {
-  const timeout = AbortSignal.timeout(GATEWAY_TIMEOUT_MS);
+function gatewayDeadline(signal, timeoutMs = GATEWAY_TIMEOUT_MS) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -139,7 +143,7 @@ async function ensureSandbox(accessToken, { signal, teamId } = {}) {
     res = await fetch(url, {
       method: "POST",
       redirect: "error",
-      signal: gatewayDeadline(signal),
+      signal: gatewayDeadline(signal, ENSURE_SANDBOX_TIMEOUT_MS),
       headers: { ...ensureSandboxHeaders(accessToken), ...(teamId === undefined ? {} : { "x-cursor-team-id": teamId }) },
       body: "{}",
     });
