@@ -24573,11 +24573,11 @@ var __webpack_modules__ = {
             }
         }
         function encryptedPayload(wrapped) {
-            if (wrapped.version != null && wrapped.version !== 1 && wrapped.version !== 2 && wrapped.version !== 3) {
+            if (wrapped.version != null && wrapped.version !== 1 && wrapped.version !== 2 && wrapped.version !== 3 && wrapped.version !== 4) {
                 throw new GrokBotGatewaySessionError("UNSUPPORTED_VERSION", `Unsupported Grok Bot gateway descriptor version ${wrapped.version}.`);
             }
             let encrypted;
-            if (wrapped.version === 2 || wrapped.version === 3) {
+            if (wrapped.version === 2 || wrapped.version === 3 || wrapped.version === 4) {
                 const entries = Object.values(wrapped.entries ?? {});
                 if (entries.length === 0) {
                     throw new GrokBotGatewaySessionError("EMPTY_ENTRIES", "Grok Bot gateway descriptor has no saved gateway entries.");
@@ -24593,6 +24593,12 @@ var __webpack_modules__ = {
                 throw new GrokBotGatewaySessionError("MISSING_ENCRYPTED_PAYLOAD", "Grok Bot gateway descriptor is missing an encrypted payload.");
             }
             return encrypted;
+        }
+        const V4_ROUTE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+        function staleV4Route(wrapped, now) {
+            if (wrapped.version !== 4) return false;
+            const [entry] = Object.values(wrapped.entries ?? {});
+            return typeof entry?.savedAtMs !== "number" || now - entry.savedAtMs > V4_ROUTE_MAX_AGE_MS;
         }
         function safeStorageKey(password, platform) {
             const iterations = platform === "linux" ? 1 : 1003;
@@ -24812,7 +24818,7 @@ var __webpack_modules__ = {
                 }
             };
         }
-        function loadGrokBotGatewaySession({ platform = process.platform, home = (0, node_os__rspack_import_3.homedir)(), env = process.env, appData, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
+        function loadGrokBotGatewaySession({ platform = process.platform, home = (0, node_os__rspack_import_3.homedir)(), env = process.env, appData, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi, now = Date.now() } = {}) {
             if (!SUPPORTED_PLATFORMS.has(platform)) return null;
             const effectiveEnv = sessionEnv({
                 env,
@@ -24822,6 +24828,7 @@ var __webpack_modules__ = {
             if (!(0, node_fs__rspack_import_2.existsSync)(path)) return null;
             const wrapped = JSON.parse((0, node_fs__rspack_import_2.readFileSync)(path, "utf8"));
             const encrypted = encryptedPayload(wrapped);
+            if (staleV4Route(wrapped, now)) return null;
             const clear = decryptAppSecret(encrypted, {
                 platform,
                 home,
@@ -24830,6 +24837,9 @@ var __webpack_modules__ = {
                 unprotectData
             });
             const descriptor = JSON.parse(clear);
+            if (wrapped.version === 4 && typeof descriptor.authorizationRefreshAtMs === "number" && now >= descriptor.authorizationRefreshAtMs) {
+                return null;
+            }
             if (!descriptor.baseUrl || !descriptor.token) {
                 throw new GrokBotGatewaySessionError("INCOMPLETE_DESCRIPTOR", "Decrypted Grok Bot gateway descriptor is incomplete.");
             }
