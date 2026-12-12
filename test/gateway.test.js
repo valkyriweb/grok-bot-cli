@@ -24,6 +24,16 @@ test("reads EnsureSandBox token field", () => {
   assert.equal(headers["x-anyrun-network-token"], "field-token");
 });
 
+test("reads EnsureSandBox gateway port token", () => {
+  const headers = headersFromEnsureSandbox({ gatewayPortToken: "port", egressTunnelPortToken: "egress" });
+  assert.deepEqual(headers, { "x-anyrun-port-token": "port" });
+});
+
+test("port token and network token combine", () => {
+  const headers = headersFromEnsureSandbox({ gateway_port_token: "port", anyrunNetworkToken: "net" });
+  assert.deepEqual(headers, { "x-anyrun-port-token": "port", "x-anyrun-network-token": "net" });
+});
+
 test("env headers override EnsureSandBox", () => {
   const headers = mergeGatewayHeaders(
     { "x-anyrun-network-token": "ensure" },

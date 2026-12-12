@@ -23,8 +23,14 @@ export function headersFromEnsureSandbox(body) {
   if (!body || typeof body !== "object") return {};
   const mapped = normalizeHeaderMap(body.gatewayHeaders || body.gateway_headers);
   if (Object.keys(mapped).length) return mapped;
+  const headers = {};
+  // Grok Bot 1.11+: the anyrun router needs the gateway port token, or it answers
+  // 404 "The request could not be routed".
+  const portToken = body.gatewayPortToken || body.gateway_port_token;
+  if (portToken) headers["x-anyrun-port-token"] = String(portToken);
   const token = body.anyrunNetworkToken || body.anyrun_network_token || body.networkToken;
-  return token ? { "x-anyrun-network-token": String(token) } : {};
+  if (token) headers["x-anyrun-network-token"] = String(token);
+  return headers;
 }
 
 export function headersFromEnv() {
